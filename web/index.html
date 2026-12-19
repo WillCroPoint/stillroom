@@ -9,7 +9,14 @@
   <link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="masthead"><a class="wordmark" href="/">{{APP_NAME}}<span>LOCAL STUDIO</span></a><span class="local-badge"><i></i> Your images stay local</span></header>
+  <header class="masthead">
+    <a class="wordmark" href="/">{{APP_NAME}}<span>LOCAL STUDIO</span></a>
+    <nav class="view-tabs" aria-label="Studio sections">
+      <button id="tab-studio" class="view-tab active" type="button">Studio</button>
+      <button id="tab-queue" class="view-tab" type="button">Queue <span id="queue-tab-count" class="tab-count">0</span></button>
+    </nav>
+    <span class="local-badge"><i></i> Your images stay local</span>
+  </header>
   <main>
     <div class="intro"><div><p class="eyebrow">YOUR FRAME. YOUR PERSPECTIVE.</p><h1>A little art, closer to home.</h1><p>Choose a frame, find your crop, and make it yours.</p></div><span class="edition">NO CLOUD.<br>JUST YOUR FRAIMIC CANVAS.</span></div>
     <section class="frame-bar" aria-label="Selected frame">
@@ -38,6 +45,7 @@
       <div id="frame-list"></div><button id="add-frame" class="secondary">+ Add a frame</button>
       <div class="manager-footer"><p>Saved on this computer in <code id="config-path">frames.json</code></p><button id="save-frames" class="primary">Save frames</button></div>
     </section>
+    <div id="studio-view">
     <div class="workspace">
       <section class="panel editor-panel">
         <div class="section-heading"><div><p class="eyebrow">COMPOSE</p><h2>Find the right perspective.</h2></div><button id="replace-image" class="text-button">Choose image</button></div>
@@ -71,9 +79,85 @@
       </aside>
     </div>
     <section class="panel result-panel">
-      <div class="result-copy"><p class="eyebrow">READY FOR YOUR WALL</p><h2>The final impression.</h2><p id="result-description">Your converted image will appear here, in the orientation of your frame.</p><div id="status" role="status" aria-live="polite">Add a frame and choose a photo to get started.</div><progress id="busy-progress" hidden aria-label="Operation in progress"></progress><button id="send" class="primary" disabled>Send to frame <span>↗</span></button><a id="download-bin" hidden download="image.bin">Save a copy of the BIN</a></div>
+      <div class="result-copy"><p class="eyebrow">READY FOR YOUR WALL</p><h2>The final impression.</h2><p id="result-description">Your converted image will appear here, in the orientation of your frame.</p><div id="status" role="status" aria-live="polite">Add a frame and choose a photo to get started.</div><progress id="busy-progress" hidden aria-label="Operation in progress"></progress><div class="result-actions"><button id="send" class="primary" disabled>Send to frame <span>↗</span></button><button id="add-to-queue" class="secondary" type="button" disabled>Add to queue</button></div><a id="download-bin" hidden download="image.bin">Save a copy of the BIN</a></div>
       <div id="result-placeholder" class="result-placeholder" aria-hidden="true"><div class="empty-frame"></div><span>YOUR NEXT PIECE</span></div>
       <a id="result-link" class="result-link" hidden target="_blank" rel="noopener"><img id="result-image" alt="Converted six-colour image in frame orientation"></a>
+    </section>
+    </div>
+    <section id="queue-view" class="panel queue-view" hidden>
+      <div class="queue-header">
+        <div>
+          <p id="queue-eyebrow" class="eyebrow">QUEUED FOR YOUR FRAME</p>
+          <h2>Queue &amp; wake schedule</h2>
+        </div>
+        <div class="sync-wrap">
+          <button id="sync-badge" class="sync-badge off" type="button" aria-expanded="false" aria-controls="wakes-popover">○ Schedule off</button>
+          <div id="wakes-popover" class="wakes-popover" hidden>
+            <h4>Upcoming wakes (local time)</h4>
+            <ul id="wakes-list"></ul>
+            <div class="wakes-footer">
+              <span>Frame clock offset</span>
+              <strong id="wakes-offset">—</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="queue-banner" class="queue-banner" role="status" aria-live="polite" hidden>
+        <span id="queue-banner-text"></span>
+        <button id="dismiss-queue-banner" type="button" class="text-button">Dismiss</button>
+      </div>
+      <div class="queue-grid">
+        <div>
+          <div class="col-head"><strong>Wake schedule</strong></div>
+          <div class="schedule-box">
+            <label class="check-row"><input type="checkbox" id="sched-enabled"> Enable scheduled wake</label>
+            <div id="sched-controls" class="sched-controls">
+              <div class="segmented" role="group" aria-label="Schedule type">
+                <label><input type="radio" name="sched-mode" value="fixed" checked><span>Fixed time</span></label>
+                <label><input type="radio" name="sched-mode" value="interval"><span>Every X hours</span></label>
+              </div>
+              <div id="sched-fixed">
+                <label for="sched-time">Wake time (your local time)</label>
+                <input type="time" id="sched-time" value="08:00">
+                <span class="days-label">Days</span>
+                <div id="sched-days" class="day-grid" role="group" aria-label="Wake days">
+                  <button type="button" class="day-btn on" data-day="mon" title="Monday" aria-pressed="true">Mo</button>
+                  <button type="button" class="day-btn on" data-day="tue" title="Tuesday" aria-pressed="true">Tu</button>
+                  <button type="button" class="day-btn on" data-day="wed" title="Wednesday" aria-pressed="true">We</button>
+                  <button type="button" class="day-btn on" data-day="thu" title="Thursday" aria-pressed="true">Th</button>
+                  <button type="button" class="day-btn on" data-day="fri" title="Friday" aria-pressed="true">Fr</button>
+                  <button type="button" class="day-btn on" data-day="sat" title="Saturday" aria-pressed="true">Sa</button>
+                  <button type="button" class="day-btn on" data-day="sun" title="Sunday" aria-pressed="true">Su</button>
+                </div>
+              </div>
+              <div id="sched-interval-wrap" hidden>
+                <label for="sched-interval">Wake every</label>
+                <select id="sched-interval">
+                  <option value="60">1 hour</option>
+                  <option value="120">2 hours</option>
+                  <option value="240">4 hours</option>
+                  <option value="360">6 hours</option>
+                  <option value="480">8 hours</option>
+                  <option value="720">12 hours</option>
+                  <option value="1440" selected>24 hours</option>
+                </select>
+              </div>
+            </div>
+            <p class="hint">Keep Stillroom running (e.g. Docker) so queued images are pushed when the frame wakes. Requires firmware 0.2.31+.</p>
+            <div class="schedule-actions">
+              <button id="save-schedule" type="button" class="primary">Save &amp; sync</button>
+              <button id="sync-schedule" type="button" class="secondary" hidden>Sync now</button>
+            </div>
+          </div>
+        </div>
+        <div>
+          <div class="col-head">
+            <span id="queue-summary"><strong>Up next</strong> · 0 images</span>
+            <button id="send-next-now" type="button" class="text-button" disabled title="Add an image to the queue first">Send next now ↗</button>
+          </div>
+          <div id="queue-list"></div>
+        </div>
+      </div>
     </section>
     <footer><span>Made for your Fraimic. At home, offline.</span><span>Local companion · independent of the online service<br>Not affiliated with, sponsored by, or endorsed by Fraimic.</span></footer>
   </main>

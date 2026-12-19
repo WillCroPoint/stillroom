@@ -211,6 +211,34 @@ class GUIServerTests(unittest.TestCase):
             self.request(f'/api/frames/{FRAME["id"]}/battery', {}, {'X-Studio-Token': ''})
         self.assertEqual(error.exception.code, 403)
         error.exception.close()
+
+        # Queue & wake schedule HTTP routes
+        queued = self.request(f'/api/frames/{FRAME["id"]}/queue', {'job_id': job['id']})
+        self.assertEqual(queued['position'], 1)
+        item_id = queued['item']['id']
+        self.assertTrue(queued['item']['keep'])
+        self.assertTrue(self.request(queued['item']['preview']).startswith(b'\x89PNG'))
+
+        toggled = self.request(f'/api/frames/{FRAME["id"]}/queue/toggle', {'item_id': item_id, 'keep': False})
+        self.assertFalse(toggled['queue']['items'][0]['keep'])
+
+        with patch('scheduler.read_info', return_value=None):
+            sched = self.request(f'/api/frames/{FRAME["id"]}/schedule', {
+                'enabled': True, 'mode': 'fixed', 'times': ['08:00'],
+                'weekdays': ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], 'interval_minutes': 1440,
+            })
+            self.assertFalse(sched['ok'])
+            self.assertEqual(sched['reason'], 'asleep')
+            self.assertTrue(sched['schedule']['pending_sync'])
+
+        with patch('scheduler.upload_bin', return_value=(200, '{"status":"rendering"}')), \
+             patch('scheduler.read_info', return_value={'battery': {'percent': 77, 'charging': False}, 'firmware_version': '0.2.31', 'local_time': '2026-12-19T12:00:00'}), \
+             patch('scheduler.set_wake_schedule', return_value={'enabled': True, 'max_idle': 120, 'next_wakes': ['2026-12-20T02:00:00-05:00']}):
+            sent_next = self.request(f'/api/frames/{FRAME["id"]}/queue/send-next', {})
+            self.assertTrue(sent_next['ok'])
+            # Once item was removed after send, and pending schedule opportunistically synced.
+            self.assertEqual(sent_next['queue']['items'], [])
+            self.assertFalse(sent_next['queue']['schedule']['pending_sync'])
         self.request('/api/config',{'version':1,'frames':[dict(FRAME,orientation='portrait')]})
         with self.assertRaises(HTTPError) as error:
             self.request('/api/send',dict(job_id=job['id'],frame_id=FRAME['id']))

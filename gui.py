@@ -27,7 +27,14 @@ from PIL import Image, ImageOps
 import convert_to_bin_spectra6 as converter
 from decode_bin import decode
 from frame_api import battery_message, read_battery, upload_bin, upload_error
+from frame_queue import FrameQueueStore, validate_schedule_input, write_json_atomic
 from panels import panel_options
+from scheduler import (
+    WakeScheduler,
+    send_next_queued_image,
+    server_utc_offset_minutes,
+    sync_frame_schedule,
+)
 
 ROOT = Path(__file__).resolve().parent
 MAX_UPLOAD = 60 * 1024 * 1024
@@ -165,19 +172,6 @@ def convert_job(source_path, directory, frame, settings):
     return target.stat().st_size
 
 
-def write_json_atomic(path, payload, prefix='.stillroom-'):
-    """Write JSON via temporary file + atomic replace to avoid partial writes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix=prefix, suffix='.json', delete=False, encoding='utf-8') as f:
-        temporary = Path(f.name)
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-        f.write('\n')
-    try:
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def load_frame_status(path):
     """Load persisted runtime frame status; fall back cleanly if missing or corrupted."""
     empty = {'version': 1, 'frames': {}}
@@ -215,6 +209,15 @@ class Studio:
         self.status_path = self.config_path.with_name('frame_status.json')
         self.config = validate_frames(json.loads(self.config_path.read_text())) if self.config_path.exists() else {'version': 1, 'frames': []}
         self.frame_status = load_frame_status(self.status_path)
+        valid_ids = {item['id'] for item in self.config['frames']}
+        pruned_status = {k: v for k, v in self.frame_status['frames'].items() if k in valid_ids}
+        if pruned_status != self.frame_status['frames']:
+            self.frame_status = {'version': 1, 'frames': pruned_status}
+            if self.status_path.exists():
+                write_json_atomic(self.status_path, self.frame_status, prefix='.frame-status-')
+        self.queue_store = FrameQueueStore(self.config_path.with_name('queue'))
+        self.queue_store.load_all(valid_ids)
+        self.queue_store.mark_dst_drift_if_needed(server_utc_offset_minutes())
         self.temp = tempfile.TemporaryDirectory(prefix='fraimic-studio-')
         self.root = Path(self.temp.name)
         self.token = secrets.token_urlsafe(32)
@@ -222,8 +225,15 @@ class Studio:
         self.sources, self.jobs = {}, {}
         self.processes = ProcessPoolExecutor(max_workers=1, mp_context=get_context('spawn'))
         self.transfers = ThreadPoolExecutor(max_workers=1)
+        self.scheduler = WakeScheduler(self.list_frames, self.queue_store, on_battery=self.record_battery)
+        self.scheduler.start()
+
+    def list_frames(self):
+        with self.lock:
+            return [dict(item) for item in self.config['frames']]
 
     def close(self):
+        self.scheduler.stop()
         self.processes.shutdown(wait=True)
         self.transfers.shutdown(wait=True)
         self.temp.cleanup()
@@ -239,6 +249,8 @@ class Studio:
                 self.frame_status = {'version': 1, 'frames': pruned}
                 if self.status_path.exists() or pruned:
                     write_json_atomic(self.status_path, self.frame_status, prefix='.frame-status-')
+            self.queue_store.prune_frames(valid_ids)
+        self.scheduler.notify()
         return config
 
     def record_battery(self, frame_id, battery):
@@ -280,6 +292,89 @@ class Studio:
             'status': cached,
             'message': f'{frame["name"]} appears asleep — tap the frame to wake it, then try again.',
         }
+
+    def add_job_to_queue(self, frame_id, data):
+        with self.lock:
+            frame = self.frame(frame_id)
+            job = self.jobs.get(data.get('job_id'))
+            if not job or job['status'] not in ('ready', 'sent', 'upload_error'):
+                raise APIError('Convert the image before adding it to the queue.', 409)
+            if job['frame']['screen'] != frame['screen'] or job['frame']['orientation'] != frame['orientation']:
+                raise APIError('The frame configuration changed. Convert again before queueing.', 409)
+            source = self.sources.get(job['source_id']) or {}
+            name = source.get('name') or 'image'
+            bin_path = self.root / job['id'] / 'image.bin'
+            preview_path = self.root / job['id'] / 'preview.png'
+            keep = data.get('keep', True)
+            front = data.get('front', False)
+            if type(keep) is not bool or type(front) is not bool:
+                raise APIError('keep and front must be booleans.')
+        try:
+            item, position, queue = self.queue_store.add_item(
+                frame['id'],
+                bin_path,
+                preview_path,
+                name=name,
+                screen=frame['screen'],
+                orientation=frame['orientation'],
+                keep=keep,
+                front=front,
+            )
+        except ValueError as exc:
+            raise APIError(str(exc))
+        self.scheduler.notify()
+        return {'item': item, 'position': position, 'queue': queue}
+
+    def queue_action(self, frame_id, action, data):
+        frame = self.frame(frame_id)
+        if action == 'send-next':
+            result = send_next_queued_image(frame, self.queue_store, on_battery=self.record_battery)
+            self.scheduler.notify()
+            result['frame_id'] = frame['id']
+            result.setdefault('queue', self.queue_store.get_frame(frame['id']))
+            return result
+        item_id = data.get('item_id')
+        if not isinstance(item_id, str) or not item_id:
+            raise APIError('Missing item_id.')
+        try:
+            if action == 'remove':
+                queue = self.queue_store.remove_item(frame['id'], item_id)
+            elif action == 'move':
+                queue = self.queue_store.move_item(frame['id'], item_id, data.get('direction'))
+            elif action == 'toggle':
+                keep = data.get('keep')
+                if keep is not None and type(keep) is not bool:
+                    raise APIError('keep must be a boolean.')
+                queue = self.queue_store.toggle_keep(frame['id'], item_id, keep=keep)
+            else:
+                raise APIError('Unknown queue action.', 404)
+        except KeyError as exc:
+            raise APIError(str(exc), 404)
+        except ValueError as exc:
+            raise APIError(str(exc))
+        self.scheduler.notify()
+        return {'frame_id': frame['id'], 'queue': queue}
+
+    def save_schedule(self, frame_id, data):
+        frame = self.frame(frame_id)
+        try:
+            validated = validate_schedule_input(data)
+        except ValueError as exc:
+            raise APIError(str(exc))
+        self.queue_store.update_schedule(frame['id'], dict(validated, sync_error=None))
+        result = sync_frame_schedule(frame, self.queue_store, on_battery=self.record_battery)
+        self.scheduler.notify()
+        result['frame_id'] = frame['id']
+        result['queue'] = self.queue_store.get_frame(frame['id'])
+        return result
+
+    def sync_schedule(self, frame_id):
+        frame = self.frame(frame_id)
+        result = sync_frame_schedule(frame, self.queue_store, on_battery=self.record_battery)
+        self.scheduler.notify()
+        result['frame_id'] = frame['id']
+        result['queue'] = self.queue_store.get_frame(frame['id'])
+        return result
 
     def frame(self, key):
         for frame in self.config['frames']:
@@ -372,6 +467,10 @@ class Studio:
             message = f'Image accepted by {frame["name"]} (HTTP {status}). The frame may still be rendering.'
             battery = read_battery(frame['host'])
             frame_status = self.record_battery(frame['id'], battery)
+            sched = self.queue_store.get_schedule(frame['id'])
+            if sched.get('pending_sync') and sched.get('sync_error') != 'firmware_too_old':
+                sync_frame_schedule(frame, self.queue_store, on_battery=self.record_battery)
+                self.scheduler.notify()
             message += ' ' + battery_message(battery)
             state = 'sent'
         except urllib.error.HTTPError as exc:
@@ -381,7 +480,13 @@ class Studio:
         except Exception as exc:
             state, message = 'upload_error', f'Upload failed. Check that the frame is awake and on this network. {exc}'
         with self.lock:
-            self.jobs[key].update(status=state, message=message, battery=battery, frame_status=frame_status)
+            self.jobs[key].update(
+                status=state,
+                message=message,
+                battery=battery,
+                frame_status=frame_status,
+                queue=self.queue_store.get_frame(frame['id']),
+            )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -427,9 +532,12 @@ class Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             if path == '/api/state':
                 with self.studio.lock:
+                    frame_ids = [item['id'] for item in self.studio.config['frames']]
                     return self.reply(dict(
                         config=self.studio.config,
                         frame_status=self.studio.frame_status['frames'],
+                        queues=self.studio.queue_store.snapshot(frame_ids),
+                        server_offset_minutes=server_utc_offset_minutes(),
                         token=self.studio.token,
                         panels=panel_options(),
                         dithers=converter.dither_options(),
@@ -464,6 +572,11 @@ class Handler(BaseHTTPRequestHandler):
                 if file.is_file():
                     mime = 'image/png' if file.suffix == '.png' else 'application/octet-stream'
                     return self.reply(file.read_bytes(), content_type=mime)
+            qmatch = re.fullmatch(r'/queue-media/([A-Za-z0-9_-]{1,80})/([a-f0-9]{8,32})\.png', path)
+            if qmatch:
+                file = self.studio.queue_store.item_preview_path(qmatch[1], qmatch[2])
+                if file is not None:
+                    return self.reply(file.read_bytes(), content_type='image/png')
             raise APIError('Not found.', 404)
         except APIError as exc:
             self.reply({'error': str(exc)}, exc.status)
@@ -495,11 +608,23 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/send':
                     result = self.studio.start_upload(data)
                 else:
-                    battery_match = re.fullmatch(r'/api/frames/([A-Za-z0-9_-]{1,80})/battery', path)
-                    if battery_match:
-                        result = self.studio.refresh_battery(battery_match[1])
-                    else:
+                    frame_match = re.fullmatch(
+                        r'/api/frames/([A-Za-z0-9_-]{1,80})/(battery|queue|queue/(?:remove|move|toggle|send-next)|schedule|schedule/sync)',
+                        path,
+                    )
+                    if not frame_match:
                         raise APIError('Not found.', 404)
+                    fid, route = frame_match[1], frame_match[2]
+                    if route == 'battery':
+                        result = self.studio.refresh_battery(fid)
+                    elif route == 'queue':
+                        result = self.studio.add_job_to_queue(fid, data)
+                    elif route.startswith('queue/'):
+                        result = self.studio.queue_action(fid, route.split('/', 1)[1], data)
+                    elif route == 'schedule':
+                        result = self.studio.save_schedule(fid, data)
+                    elif route == 'schedule/sync':
+                        result = self.studio.sync_schedule(fid)
             self.reply(result)
         except APIError as exc:
             self.reply({'error': str(exc)}, exc.status)

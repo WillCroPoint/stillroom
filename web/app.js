@@ -5,6 +5,9 @@ const $ = id => document.getElementById(id);
 const state = {
   config: { version: 1, frames: [] },
   frameStatus: {},
+  queues: {},
+  serverOffsetMinutes: 0,
+  view: 'studio',
   token: '',
   panels: {},
   profiles: {},
@@ -42,6 +45,341 @@ function showFrameNotice(message, kind = '') {
 
 function hideFrameNotice() {
   $('frame-notice').hidden = true;
+}
+
+function showQueueBanner(message, kind = '') {
+  $('queue-banner-text').textContent = message;
+  $('queue-banner').className = kind ? `queue-banner ${kind}` : 'queue-banner';
+  $('queue-banner').hidden = false;
+}
+
+function hideQueueBanner() {
+  $('queue-banner').hidden = true;
+}
+
+function formatWakeTime(isoString) {
+  const ts = Date.parse(isoString);
+  if (!Number.isFinite(ts)) {
+    return isoString;
+  }
+  const dt = new Date(ts);
+  const now = new Date();
+  const timeStr = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(dt);
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  if (sameDay(dt, now)) {
+    return `today ${timeStr}`;
+  }
+  if (sameDay(dt, tomorrow)) {
+    return `tomorrow ${timeStr}`;
+  }
+  const dayStr = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' }).format(dt);
+  return `${dayStr}, ${timeStr}`;
+}
+
+function formatWakeRow(isoString) {
+  const ts = Date.parse(isoString);
+  if (!Number.isFinite(ts)) {
+    return { label: isoString, rel: '' };
+  }
+  const dt = new Date(ts);
+  const label = new Intl.DateTimeFormat(undefined, {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(dt);
+  const diffMin = Math.max(0, Math.round((ts - Date.now()) / 60000));
+  let rel;
+  if (diffMin < 60) {
+    rel = diffMin <= 1 ? 'soon' : `in ${diffMin}m`;
+  } else if (diffMin < 1440) {
+    rel = `in ${Math.round(diffMin / 60)}h`;
+  } else {
+    rel = `in ${Math.round(diffMin / 1440)}d`;
+  }
+  return { label, rel };
+}
+
+function formatOffsetDelta(schedule) {
+  const frameOff = schedule?.frame_offset_minutes;
+  const srvOff = schedule?.server_offset_minutes ?? state.serverOffsetMinutes;
+  if (typeof frameOff !== 'number' || typeof srvOff !== 'number') {
+    return '—';
+  }
+  const diff = frameOff - srvOff;
+  if (diff === 0) {
+    return '0h · local';
+  }
+  const sign = diff > 0 ? '+' : '−';
+  const abs = Math.abs(diff);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  return `${sign}${h}h${m ? String(m).padStart(2, '0') : ''} · auto`;
+}
+
+function activeQueue() {
+  const f = frame();
+  if (!f) {
+    return { items: [], schedule: null };
+  }
+  if (!state.queues[f.id]) {
+    state.queues[f.id] = {
+      items: [],
+      schedule: {
+        enabled: false,
+        mode: 'fixed',
+        times: ['08:00'],
+        weekdays: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+        interval_minutes: 1440,
+        pending_sync: false,
+        synced_at: null,
+        sync_error: null,
+        firmware_version: null,
+        next_wakes: [],
+      },
+    };
+  }
+  return state.queues[f.id];
+}
+
+function setView(view) {
+  state.view = view;
+  $('studio-view').hidden = view !== 'studio';
+  $('queue-view').hidden = view !== 'queue';
+  $('tab-studio').classList.toggle('active', view === 'studio');
+  $('tab-queue').classList.toggle('active', view === 'queue');
+  $('wakes-popover').hidden = true;
+  $('sync-badge').setAttribute('aria-expanded', 'false');
+  if (view === 'queue') {
+    renderQueueView();
+  }
+  refreshControls();
+}
+
+function updateScheduleControlsState() {
+  const enabled = $('sched-enabled').checked;
+  const mode = document.querySelector('input[name=sched-mode]:checked').value;
+  $('sched-controls').classList.toggle('is-disabled', !enabled);
+  $('sched-fixed').hidden = mode !== 'fixed';
+  $('sched-interval-wrap').hidden = mode !== 'interval';
+  for (const el of $('sched-controls').querySelectorAll('input, select, button')) {
+    el.disabled = state.busy || !enabled || !frame();
+  }
+}
+
+function renderQueueView() {
+  const f = frame();
+  const queue = activeQueue();
+  $('queue-tab-count').textContent = String(queue.items.length);
+  if (!f) {
+    $('queue-eyebrow').textContent = 'QUEUED FOR YOUR FRAME';
+    $('queue-list').replaceChildren();
+    return;
+  }
+  $('queue-eyebrow').textContent = `QUEUED FOR ${f.name.toUpperCase()}`;
+
+  const sched = queue.schedule;
+  $('sched-enabled').checked = Boolean(sched.enabled);
+  const modeRadio = document.querySelector(`input[name=sched-mode][value="${sched.mode === 'interval' ? 'interval' : 'fixed'}"]`);
+  if (modeRadio) {
+    modeRadio.checked = true;
+  }
+  $('sched-time').value = (sched.times && sched.times[0]) || '08:00';
+  $('sched-interval').value = String(sched.interval_minutes || 1440);
+  const activeDays = new Set(sched.weekdays || []);
+  for (const btn of $('sched-days').querySelectorAll('.day-btn')) {
+    const on = activeDays.has(btn.dataset.day);
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', String(on));
+  }
+  updateScheduleControlsState();
+
+  const badge = $('sync-badge');
+  const wakes = (sched.next_wakes || []).filter(w => Date.parse(w) > Date.now() - 120000);
+  $('sync-schedule').hidden = !sched.pending_sync || sched.sync_error === 'firmware_too_old';
+
+  if (sched.sync_error === 'firmware_too_old') {
+    badge.className = 'sync-badge error';
+    badge.textContent = sched.firmware_version
+      ? `● Firmware ${sched.firmware_version} unsupported`
+      : '● Firmware update required';
+    $('wakes-popover').hidden = true;
+  } else if (sched.pending_sync) {
+    badge.className = 'sync-badge pending';
+    badge.textContent = sched.synced_at ? '● Pending sync' : '● Pending initial sync';
+    $('wakes-popover').hidden = true;
+  } else if (sched.enabled) {
+    badge.className = 'sync-badge';
+    badge.textContent = wakes.length
+      ? `● Synced · Next wake ${formatWakeTime(wakes[0])} ▾`
+      : '● Synced · Active';
+    const ul = $('wakes-list');
+    ul.replaceChildren();
+    wakes.slice(0, 5).forEach((iso, idx) => {
+      const { label, rel } = formatWakeRow(iso);
+      const li = document.createElement('li');
+      const left = document.createElement('span');
+      left.textContent = label;
+      const right = document.createElement('span');
+      right.textContent = idx === 0 ? 'Next' : rel;
+      li.append(left, right);
+      ul.append(li);
+    });
+    $('wakes-offset').textContent = formatOffsetDelta(sched);
+  } else {
+    badge.className = 'sync-badge off';
+    badge.textContent = '○ Schedule off';
+    $('wakes-popover').hidden = true;
+  }
+
+  // Up next header (consistent across all states)
+  const totalBytes = queue.items.reduce((sum, it) => sum + (it.bytes || 0), 0);
+  const summary = $('queue-summary');
+  summary.replaceChildren();
+  const titleStrong = document.createElement('strong');
+  titleStrong.textContent = 'Up next';
+  const countLabel = queue.items.length === 0
+    ? ' · 0 images'
+    : ` · ${queue.items.length} ${queue.items.length === 1 ? 'image' : 'images'} (${(totalBytes / 1000000).toFixed(2)} MB)`;
+  summary.append(titleStrong, countLabel);
+
+  const sendNextBtn = $('send-next-now');
+  sendNextBtn.disabled = state.busy || queue.items.length === 0;
+  sendNextBtn.title = queue.items.length === 0
+    ? 'Add an image to the queue first'
+    : 'Send the Next image immediately (frame must be awake)';
+
+  // Queue items or empty state
+  const listEl = $('queue-list');
+  listEl.replaceChildren();
+  if (!queue.items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'queue-empty';
+    const h3 = document.createElement('h3');
+    h3.textContent = 'No images queued yet.';
+    const p = document.createElement('p');
+    p.textContent = 'Convert a photo in Studio, then click Add to queue to line it up for the next wake.';
+    empty.append(h3, p);
+    if (sched.enabled && sched.sync_error !== 'firmware_too_old') {
+      const note = document.createElement('div');
+      note.className = 'queue-empty-note';
+      note.textContent =
+        `Scheduled wake is still active on ${f.name}. Stillroom will skip uploading while the queue is empty — add an image, or disable Scheduled wake to save battery.`;
+      empty.append(note);
+    }
+    listEl.append(empty);
+    return;
+  }
+
+  queue.items.forEach((item, idx) => {
+    const card = document.createElement('div');
+    card.className = 'queue-item';
+
+    const img = document.createElement('img');
+    img.className = 'queue-thumb';
+    img.src = item.preview;
+    img.alt = item.name;
+
+    const info = document.createElement('div');
+    info.className = 'queue-item-info';
+
+    const title = document.createElement('div');
+    title.className = 'queue-item-title';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'queue-item-name';
+    nameSpan.textContent = item.name;
+    title.append(nameSpan);
+    if (idx === 0) {
+      const nextBadge = document.createElement('span');
+      nextBadge.className = 'next-badge';
+      nextBadge.textContent = 'Next';
+      title.append(nextBadge);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'queue-item-meta';
+    const mb = ((item.bytes || 0) / 1000000).toFixed(2);
+    const retention = item.keep ? 'Stays in carousel' : 'Removed after sending';
+    meta.textContent = `Added ${formatAge(item.added_at, true)} · ${mb} MB · ${retention}`;
+    info.append(title, meta);
+
+    const controls = document.createElement('div');
+    controls.className = 'queue-item-controls';
+
+    const modeBtn = document.createElement('button');
+    modeBtn.type = 'button';
+    modeBtn.className = `mode-pill ${item.keep ? 'keep' : 'once'}`;
+    modeBtn.textContent = item.keep ? '↻ Keep' : '1× Once';
+    modeBtn.title = item.keep
+      ? 'Keep in carousel (click to switch to Once)'
+      : 'One-time send (click to switch to Keep)';
+    modeBtn.disabled = state.busy;
+    modeBtn.onclick = () => runQueueAction('toggle', { item_id: item.id, keep: !item.keep });
+
+    const btnGroup = document.createElement('div');
+    btnGroup.className = 'queue-btn-group';
+
+    const upBtn = document.createElement('button');
+    upBtn.type = 'button';
+    upBtn.className = 'mini-btn';
+    upBtn.textContent = '↑';
+    upBtn.title = 'Move up';
+    upBtn.setAttribute('aria-label', 'Move up');
+    upBtn.disabled = state.busy || idx === 0;
+    upBtn.onclick = () => runQueueAction('move', { item_id: item.id, direction: 'up' });
+
+    const downBtn = document.createElement('button');
+    downBtn.type = 'button';
+    downBtn.className = 'mini-btn';
+    downBtn.textContent = '↓';
+    downBtn.title = 'Move down';
+    downBtn.setAttribute('aria-label', 'Move down');
+    downBtn.disabled = state.busy || idx === queue.items.length - 1;
+    downBtn.onclick = () => runQueueAction('move', { item_id: item.id, direction: 'down' });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'mini-btn danger';
+    delBtn.textContent = '✕';
+    delBtn.title = 'Remove from queue';
+    delBtn.setAttribute('aria-label', 'Remove from queue');
+    delBtn.disabled = state.busy;
+    delBtn.onclick = () => runQueueAction('remove', { item_id: item.id });
+
+    btnGroup.append(upBtn, downBtn, delBtn);
+    controls.append(modeBtn, btnGroup);
+    card.append(img, info, controls);
+    listEl.append(card);
+  });
+}
+
+async function runQueueAction(action, payload) {
+  const f = frame();
+  if (!f || state.busy) {
+    return;
+  }
+  setBusy(true);
+  try {
+    const result = await api(`/api/frames/${encodeURIComponent(f.id)}/queue/${action}`, payload);
+    if (result.queue) {
+      state.queues[f.id] = result.queue;
+    }
+    if (result.battery_status) {
+      state.frameStatus[f.id] = result.battery_status;
+      renderBattery();
+    }
+    if (result.message) {
+      showQueueBanner(result.message, result.ok === false ? 'warn' : 'success');
+    }
+    renderQueueView();
+  } catch (error) {
+    showQueueBanner(error.message, 'error');
+  } finally {
+    setBusy(false);
+  }
 }
 
 function formatAge(isoString, compact = false) {
@@ -222,6 +560,11 @@ function refreshControls() {
   $('refresh-battery').disabled = state.busy || state.checkingBattery || !frame();
   $('convert').disabled = state.busy || !state.source || !frame() || !$('frame-manager').hidden;
   $('send').disabled = state.busy || !state.job || !$('frame-manager').hidden;
+  $('add-to-queue').disabled = state.busy || !state.job || !$('frame-manager').hidden;
+  $('save-schedule').disabled = state.busy || !frame();
+  $('sync-schedule').disabled = state.busy || !frame();
+  $('send-next-now').disabled = state.busy || !frame() || activeQueue().items.length === 0;
+  updateScheduleControlsState();
 
   const crop = fit() === 'crop';
   const backgroundAvailable = Boolean(state.source) && (!crop || state.source.transparent);
@@ -412,7 +755,9 @@ function selectedFrameChanged() {
     localStorage.setItem('fraimic-frame', f?.id || '');
   } catch {}
   hideFrameNotice();
+  hideQueueBanner();
   renderBattery();
+  renderQueueView();
   resetCrop();
   invalidate();
   refreshControls();
@@ -517,6 +862,11 @@ $('save-frames').onclick = async () => {
         delete state.frameStatus[id];
       }
     }
+    for (const id of Object.keys(state.queues)) {
+      if (!validIds.has(id)) {
+        delete state.queues[id];
+      }
+    }
     $('frame-manager').hidden = true;
     renderFrames(selected);
     notify('Frames saved. Choose a photo to begin.', 'success');
@@ -529,6 +879,136 @@ $('save-frames').onclick = async () => {
 
 $('frame-select').onchange = selectedFrameChanged;
 $('dismiss-frame-notice').onclick = hideFrameNotice;
+$('dismiss-queue-banner').onclick = hideQueueBanner;
+$('tab-studio').onclick = () => setView('studio');
+$('tab-queue').onclick = () => setView('queue');
+
+$('sync-badge').onclick = event => {
+  event.stopPropagation();
+  const sched = activeQueue().schedule;
+  const hasWakes = sched && sched.enabled && !sched.pending_sync && sched.sync_error !== 'firmware_too_old' && (sched.next_wakes || []).length > 0;
+  if (!hasWakes) {
+    return;
+  }
+  const open = $('wakes-popover').hidden;
+  $('wakes-popover').hidden = !open;
+  $('sync-badge').setAttribute('aria-expanded', String(open));
+};
+
+document.addEventListener('click', event => {
+  if (!$('wakes-popover').hidden && !event.target.closest('.sync-wrap')) {
+    $('wakes-popover').hidden = true;
+    $('sync-badge').setAttribute('aria-expanded', 'false');
+  }
+});
+
+$('sched-enabled').onchange = updateScheduleControlsState;
+for (const radio of document.querySelectorAll('input[name=sched-mode]')) {
+  radio.onchange = updateScheduleControlsState;
+}
+for (const btn of $('sched-days').querySelectorAll('.day-btn')) {
+  btn.onclick = () => {
+    const on = !btn.classList.contains('on');
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', String(on));
+  };
+}
+
+$('save-schedule').onclick = async () => {
+  const f = frame();
+  if (!f || state.busy) {
+    return;
+  }
+  const enabled = $('sched-enabled').checked;
+  const mode = document.querySelector('input[name=sched-mode]:checked').value;
+  const weekdays = [...$('sched-days').querySelectorAll('.day-btn.on')].map(b => b.dataset.day);
+  const payload = {
+    enabled,
+    mode,
+    times: [$('sched-time').value || '08:00'],
+    weekdays,
+    interval_minutes: Number($('sched-interval').value),
+  };
+  setBusy(true);
+  hideQueueBanner();
+  try {
+    const result = await api(`/api/frames/${encodeURIComponent(f.id)}/schedule`, payload);
+    if (result.queue) {
+      state.queues[f.id] = result.queue;
+    }
+    if (result.battery_status) {
+      state.frameStatus[f.id] = result.battery_status;
+      renderBattery();
+    }
+    renderQueueView();
+    const kind = result.ok ? 'success' : (result.reason === 'firmware_too_old' ? 'error' : 'warn');
+    showQueueBanner(result.message, kind);
+  } catch (error) {
+    showQueueBanner(error.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+};
+
+$('sync-schedule').onclick = async () => {
+  const f = frame();
+  if (!f || state.busy) {
+    return;
+  }
+  setBusy(true);
+  hideQueueBanner();
+  try {
+    const result = await api(`/api/frames/${encodeURIComponent(f.id)}/schedule/sync`, {});
+    if (result.queue) {
+      state.queues[f.id] = result.queue;
+    }
+    if (result.battery_status) {
+      state.frameStatus[f.id] = result.battery_status;
+      renderBattery();
+    }
+    renderQueueView();
+    const kind = result.ok ? 'success' : (result.reason === 'firmware_too_old' ? 'error' : 'warn');
+    showQueueBanner(result.message, kind);
+  } catch (error) {
+    showQueueBanner(error.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+};
+
+$('send-next-now').onclick = () => runQueueAction('send-next', {});
+
+$('add-to-queue').onclick = async () => {
+  const f = frame();
+  if (!f || !state.job || state.busy) {
+    return;
+  }
+  setBusy(true);
+  try {
+    const result = await api(`/api/frames/${encodeURIComponent(f.id)}/queue`, {
+      job_id: state.job.id,
+      keep: true,
+      front: false,
+    });
+    if (result.queue) {
+      state.queues[f.id] = result.queue;
+    }
+    renderQueueView();
+    const sched = activeQueue().schedule;
+    const wakes = (sched?.next_wakes || []).filter(w => Date.parse(w) > Date.now() - 120000);
+    if (sched?.enabled && !sched.pending_sync && wakes.length) {
+      notify(`Added to ${f.name}’s queue (position ${result.position}). Next wake: ${formatWakeTime(wakes[0])}.`, 'success');
+    } else if (sched?.enabled && sched.pending_sync) {
+      notify(`Added to ${f.name}’s queue (position ${result.position}). Open the Queue tab to sync the wake schedule with your frame.`, 'success');
+    } else {
+      notify(`Added to ${f.name}’s queue (position ${result.position}). Scheduled wake is off — open the Queue tab to set a schedule.`, 'success');
+    }
+  } catch (error) {
+    notify(error.message, 'error');
+  } finally {
+    setBusy(false);
+  }
+};
 $('refresh-battery').onclick = async () => {
   const f = frame();
   if (!f || state.busy || state.checkingBattery) {
@@ -879,6 +1359,10 @@ $('send').onclick = async () => {
       state.frameStatus[job.frame.id] = job.frame_status;
       renderBattery();
     }
+    if (job.queue) {
+      state.queues[job.frame.id] = job.queue;
+      renderQueueView();
+    }
     notify(job.message, 'success');
     $('send').innerHTML = 'Send again <span>↗</span>';
   } catch (error) {
@@ -893,6 +1377,8 @@ $('send').onclick = async () => {
     const data = await api('/api/state');
     state.config = data.config;
     state.frameStatus = data.frame_status || {};
+    state.queues = data.queues || {};
+    state.serverOffsetMinutes = data.server_offset_minutes ?? 0;
     state.token = data.token;
     state.panels = data.panels;
     state.profiles = data.profiles;
