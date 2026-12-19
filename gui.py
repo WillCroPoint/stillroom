@@ -225,6 +225,14 @@ def load_frame_status(path):
     return {'version': 1, 'frames': cleaned}
 
 
+def save_queue_thumbnail(source_png, target_png, max_size=240):
+    """Save a smooth LANCZOS thumbnail so dithered previews do not alias in the queue UI."""
+    with Image.open(source_png) as image:
+        thumb = image.convert('RGB')
+        thumb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+        thumb.save(target_png, format='PNG', optimize=True)
+
+
 class Studio:
     def __init__(self, config_path, app_name=DEFAULT_APP_NAME, api_token=None):
         self.app_name = app_name
@@ -334,16 +342,19 @@ class Studio:
             if type(keep) is not bool or type(front) is not bool:
                 raise APIError('keep and front must be booleans.')
         try:
-            item, position, queue = self.queue_store.add_item(
-                frame['id'],
-                bin_path,
-                preview_path,
-                name=name,
-                screen=frame['screen'],
-                orientation=frame['orientation'],
-                keep=keep,
-                front=front,
-            )
+            with tempfile.TemporaryDirectory(prefix='fraimic-thumb-') as tmp:
+                thumb_path = Path(tmp) / 'thumb.png'
+                save_queue_thumbnail(preview_path, thumb_path)
+                item, position, queue = self.queue_store.add_item(
+                    frame['id'],
+                    bin_path,
+                    thumb_path,
+                    name=name,
+                    screen=frame['screen'],
+                    orientation=frame['orientation'],
+                    keep=keep,
+                    front=front,
+                )
         except ValueError as exc:
             raise APIError(str(exc))
         self.scheduler.notify()
@@ -425,11 +436,13 @@ class Studio:
                     raise APIError(str(exc))
                 display_name = clean_name or 'image.png'
 
+            thumb_png = tmpdir / 'thumb.png'
+            save_queue_thumbnail(target_png, thumb_png)
             try:
                 item, position, queue = self.queue_store.add_item(
                     frame['id'],
                     target_bin,
-                    target_png,
+                    thumb_png,
                     name=display_name,
                     screen=frame['screen'],
                     orientation=frame['orientation'],

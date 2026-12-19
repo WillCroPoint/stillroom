@@ -311,6 +311,7 @@ main {
   position: absolute;
   inset: 0;
   width: 100%;
+  height: 100%;
   min-width: 0;
   border: none;
   padding: 8px 28px 8px 0;
@@ -610,9 +611,10 @@ select,
 input[type=text],
 input[type=number] {
   width: 100%;
+  height: 40px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 10px;
+  padding: 0 10px;
   color: var(--ink);
   background: var(--field);
 }
@@ -1093,9 +1095,10 @@ progress {
 
 .schedule-box input[type=time] {
   width: 100%;
+  height: 40px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  padding: 9px 10px;
+  padding: 0 10px;
   color: var(--ink);
   background: var(--card);
 }

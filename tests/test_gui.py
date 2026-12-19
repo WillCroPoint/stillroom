@@ -353,7 +353,7 @@ class GUIServerTests(unittest.TestCase):
             self.assertFalse(res1['item']['keep'])
             self.assertEqual(res1['item']['bytes'], 960000)
             with Image.open(io.BytesIO(self.request(res1['item']['preview']))) as preview:
-                self.assertEqual(preview.size, (1600, 1200))
+                self.assertEqual(preview.size, (240, 180))
 
             # 2. Raw .bin without X-Filename (auto-detected)
             res2 = self.request(
