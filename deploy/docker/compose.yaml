@@ -16,6 +16,8 @@ services:
     environment:
       STUDIO_APP_NAME: "${STUDIO_APP_NAME:-}"
       FRAIMIC_PUBLIC_ORIGIN: "${FRAIMIC_PUBLIC_ORIGIN:-http://localhost:8080}"
+      TZ: "${TZ:-}"
+      STILLROOM_API_TOKEN: "${STILLROOM_API_TOKEN:-}"
       TMPDIR: /tmp
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8080}:8080"

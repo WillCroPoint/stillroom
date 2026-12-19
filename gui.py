@@ -17,7 +17,7 @@ import signal
 import tempfile
 from threading import RLock
 import urllib.error
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 import webbrowser
 
@@ -39,6 +39,29 @@ from scheduler import (
 ROOT = Path(__file__).resolve().parent
 MAX_UPLOAD = 60 * 1024 * 1024
 MAX_PIXELS = 40_000_000
+
+
+def load_api_token(environ=None):
+    """Optional static Bearer token for local scripts/automation (empty = disabled)."""
+    env = os.environ if environ is None else environ
+    raw = env.get('STILLROOM_API_TOKEN', '')
+    token = raw.strip()
+    if not token:
+        return None
+    if any(c.isspace() or not c.isprintable() for c in token):
+        raise ValueError('STILLROOM_API_TOKEN must not contain whitespace or control characters')
+    return token
+
+
+def parse_bool_param(value, default):
+    if value is None:
+        return default
+    lowered = str(value).strip().lower()
+    if lowered in ('1', 'true', 'yes', 'on'):
+        return True
+    if lowered in ('0', 'false', 'no', 'off'):
+        return False
+    raise APIError(f'Invalid boolean parameter: {value}')
 
 
 def validate_origin(value):
@@ -203,8 +226,9 @@ def load_frame_status(path):
 
 
 class Studio:
-    def __init__(self, config_path, app_name=DEFAULT_APP_NAME):
+    def __init__(self, config_path, app_name=DEFAULT_APP_NAME, api_token=None):
         self.app_name = app_name
+        self.api_token = api_token
         self.config_path = Path(config_path)
         self.status_path = self.config_path.with_name('frame_status.json')
         self.config = validate_frames(json.loads(self.config_path.read_text())) if self.config_path.exists() else {'version': 1, 'frames': []}
@@ -322,6 +346,98 @@ class Studio:
             )
         except ValueError as exc:
             raise APIError(str(exc))
+        self.scheduler.notify()
+        return {'item': item, 'position': position, 'queue': queue}
+
+    def add_raw_to_queue(self, frame_id, raw, filename, query):
+        """Accept a raw image (PNG/JPG/WebP/HEIC) or .bin directly into a frame's queue."""
+        frame = self.frame(frame_id)
+        panel = converter.PANELS[frame['screen']]
+        keep = parse_bool_param(query.get('keep', [None])[0], True)
+        front = parse_bool_param(query.get('front', [None])[0], False)
+        clean_name = Path(filename).name if filename else ''
+        suffix = Path(clean_name).suffix.lower() if clean_name else ''
+
+        def try_open_image():
+            import io
+            with Image.open(io.BytesIO(raw)) as source:
+                if source.width * source.height > MAX_PIXELS:
+                    raise APIError('Image too large (maximum 40 megapixels).')
+                transposed = ImageOps.exif_transpose(source)
+                return transposed.convert('RGBA')
+
+        is_bin = suffix == '.bin'
+        image = None
+        if not is_bin:
+            if suffix and suffix not in ('.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'):
+                raise APIError('Choose a JPG, PNG, WebP, HEIC image or .bin file.')
+            if suffix in ('.heic', '.heif') and not converter.HEIC_SUPPORTED:
+                raise APIError('HEIC support requires pillow-heif. Install it in your Python environment.')
+            try:
+                image = try_open_image()
+            except APIError:
+                raise
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                if not suffix and len(raw) == panel.bin_size:
+                    is_bin = True
+                else:
+                    raise APIError(f'Unable to read this image: {exc}')
+
+        with tempfile.TemporaryDirectory(prefix='fraimic-api-queue-') as tmp:
+            tmpdir = Path(tmp)
+            target_bin = tmpdir / 'image.bin'
+            target_png = tmpdir / 'preview.png'
+            if is_bin:
+                if len(raw) != panel.bin_size:
+                    raise APIError(
+                        f'BIN must be exactly {panel.bin_size} bytes for panel {frame["screen"]}, got {len(raw)}.'
+                    )
+                target_bin.write_bytes(raw)
+                try:
+                    preview, _ = decode(target_bin)
+                except ValueError as exc:
+                    raise APIError(f'Invalid BIN file: {exc}')
+                if frame['orientation'] == 'landscape':
+                    preview = preview.transpose(Image.Transpose.ROTATE_90)
+                preview.save(target_png)
+                display_name = clean_name or 'image.bin'
+            else:
+                raw_settings = {}
+                for key in ('fit', 'profile', 'dither', 'background', 'background_color', 'letterbox'):
+                    if key in query and query[key]:
+                        raw_settings[key] = query[key][0]
+                if 'rotation' in query and query['rotation']:
+                    try:
+                        raw_settings['rotation'] = int(query['rotation'][0])
+                    except ValueError:
+                        raise APIError('Rotation must be 0, 90, 180 or 270.')
+                if 'background_angle' in query and query['background_angle']:
+                    try:
+                        raw_settings['background_angle'] = float(query['background_angle'][0])
+                    except ValueError:
+                        raise APIError('Invalid background_angle.')
+                settings = validate_settings(raw_settings)
+                source_path = tmpdir / 'source.png'
+                image.save(source_path)
+                try:
+                    convert_job(str(source_path), str(tmpdir), frame, settings)
+                except ValueError as exc:
+                    raise APIError(str(exc))
+                display_name = clean_name or 'image.png'
+
+            try:
+                item, position, queue = self.queue_store.add_item(
+                    frame['id'],
+                    target_bin,
+                    target_png,
+                    name=display_name,
+                    screen=frame['screen'],
+                    orientation=frame['orientation'],
+                    keep=keep,
+                    front=front,
+                )
+            except ValueError as exc:
+                raise APIError(str(exc))
         self.scheduler.notify()
         return {'item': item, 'position': position, 'queue': queue}
 
@@ -523,8 +639,19 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get('Origin')
         if origin and origin != allowed[host]:
             raise APIError('Cross-origin request rejected.', 403)
-        if write and not secrets.compare_digest(self.headers.get('X-Studio-Token', ''), self.studio.token):
-            raise APIError('Session expired. Reload the page.', 403)
+        if write:
+            studio_ok = secrets.compare_digest(self.headers.get('X-Studio-Token', ''), self.studio.token)
+            auth = self.headers.get('Authorization', '')
+            bearer_ok = (
+                bool(self.studio.api_token)
+                and not origin
+                and auth.startswith('Bearer ')
+                and secrets.compare_digest(auth[7:], self.studio.api_token)
+            )
+            if not (studio_ok or bearer_ok):
+                if auth.startswith('Bearer '):
+                    raise APIError('Invalid API token.', 403)
+                raise APIError('Session expired. Reload the page.', 403)
 
     def do_GET(self):
         try:
@@ -586,8 +713,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self.check_request(write=True)
-            path = urlsplit(self.path).path
-            limit = MAX_UPLOAD if path == '/api/images' else 65536
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            query = parse_qs(parsed.query)
+            content_type = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+            queue_match = re.fullmatch(r'/api/frames/([A-Za-z0-9_-]{1,80})/queue', path)
+            has_filename = bool(self.headers.get('X-Filename'))
+            could_be_raw_queue = bool(queue_match) and content_type != 'application/json'
+            limit = MAX_UPLOAD if (path == '/api/images' or could_be_raw_queue) else 65536
             try:
                 size = int(self.headers.get('Content-Length', '0'))
             except ValueError:
@@ -595,8 +728,19 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= limit:
                 raise APIError('File or request too large (image limit: 60 MB).', 413)
             raw = self.rfile.read(size)
+            raw_queue_upload = (
+                could_be_raw_queue
+                and (has_filename or not raw.lstrip().startswith(b'{'))
+            )
             if path == '/api/images':
                 result = self.studio.add_image(raw, unquote(self.headers.get('X-Filename', 'image')))
+            elif raw_queue_upload:
+                result = self.studio.add_raw_to_queue(
+                    queue_match[1],
+                    raw,
+                    unquote(self.headers.get('X-Filename', '')),
+                    query,
+                )
             else:
                 data = json.loads(raw)
                 if not isinstance(data, dict):
@@ -652,7 +796,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     studio = None
     try:
-        studio = Studio(args.config.resolve(), app_name=load_app_name())
+        studio = Studio(args.config.resolve(), app_name=load_app_name(), api_token=load_api_token())
         with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
             server.studio = studio
             server.public_origin = args.public_origin

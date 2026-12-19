@@ -81,6 +81,10 @@ class GUIImageTests(unittest.TestCase):
         for host in ['fraimic.local','192.168.1.5','127.0.0.1:12345','[::1]:8080']:
             self.assertEqual(gui.validate_host(host),host)
         with self.assertRaises(gui.APIError): gui.validate_frames({'version':1,'frames':[FRAME,FRAME]})
+        self.assertIsNone(gui.load_api_token({'STILLROOM_API_TOKEN': ''}))
+        self.assertEqual(gui.load_api_token({'STILLROOM_API_TOKEN': '  abc123  '}), 'abc123')
+        with self.assertRaises(ValueError):
+            gui.load_api_token({'STILLROOM_API_TOKEN': 'bad token with spaces'})
 
     def test_frame_status_persistence_pruning_and_corruption_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -292,6 +296,108 @@ class GUIServerTests(unittest.TestCase):
         error.exception.close()
         self.assertIn(b'<title>Stillroom</title>',self.request('/'))
         self.assertIn(b'--accent:',self.request('/style.css'))
+
+    def test_external_queue_api_png_bin_and_bearer_token(self):
+        self.request('/api/config', {'version': 1, 'frames': [FRAME]})
+        # Bearer rejected when STILLROOM_API_TOKEN is not configured.
+        with self.assertRaises(HTTPError) as error:
+            self.request(
+                f'/api/frames/{FRAME["id"]}/queue',
+                image_bytes(),
+                {'X-Studio-Token': '', 'Authorization': 'Bearer secret-123', 'Content-Type': 'application/octet-stream'},
+            )
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
+
+        original_token = self.studio.api_token
+        self.studio.api_token = 'secret-123'
+        try:
+            # Wrong Bearer -> 403
+            with self.assertRaises(HTTPError) as error:
+                self.request(
+                    f'/api/frames/{FRAME["id"]}/queue',
+                    image_bytes(),
+                    {'X-Studio-Token': '', 'Authorization': 'Bearer wrong', 'Content-Type': 'application/octet-stream'},
+                )
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+
+            # Bearer with browser Origin header -> 403 (CSRF guard)
+            with self.assertRaises(HTTPError) as error:
+                self.request(
+                    f'/api/frames/{FRAME["id"]}/queue',
+                    image_bytes(),
+                    {
+                        'X-Studio-Token': '',
+                        'Authorization': 'Bearer secret-123',
+                        'Origin': self.base,
+                        'Content-Type': 'application/octet-stream',
+                    },
+                )
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+
+            # 1. Raw PNG with X-Filename + keep=0 + front=1
+            res1 = self.request(
+                f'/api/frames/{FRAME["id"]}/queue?keep=0&front=1&fit=letterbox&profile=natural',
+                image_bytes(),
+                {
+                    'X-Studio-Token': '',
+                    'Authorization': 'Bearer secret-123',
+                    'X-Filename': 'daily_calendar.png',
+                    'Content-Type': 'application/octet-stream',
+                },
+            )
+            self.assertEqual(res1['position'], 1)
+            self.assertEqual(res1['item']['name'], 'daily_calendar.png')
+            self.assertFalse(res1['item']['keep'])
+            self.assertEqual(res1['item']['bytes'], 960000)
+            with Image.open(io.BytesIO(self.request(res1['item']['preview']))) as preview:
+                self.assertEqual(preview.size, (1600, 1200))
+
+            # 2. Raw .bin without X-Filename (auto-detected)
+            res2 = self.request(
+                f'/api/frames/{FRAME["id"]}/queue?keep=1',
+                b'\x11' * 960000,
+                {
+                    'X-Studio-Token': '',
+                    'Authorization': 'Bearer secret-123',
+                    'Content-Type': 'application/octet-stream',
+                },
+            )
+            self.assertEqual(res2['item']['name'], 'image.bin')
+            self.assertTrue(res2['item']['keep'])
+            self.assertEqual(res2['position'], 2)
+
+            # 3. Wrong-size .bin rejected with 400
+            with self.assertRaises(HTTPError) as error:
+                self.request(
+                    f'/api/frames/{FRAME["id"]}/queue',
+                    b'\x11' * 100,
+                    {
+                        'X-Studio-Token': '',
+                        'Authorization': 'Bearer secret-123',
+                        'X-Filename': 'bad.bin',
+                        'Content-Type': 'application/octet-stream',
+                    },
+                )
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+
+            # 4. Raw PNG without X-Filename (auto-detected as image.png)
+            res3 = self.request(
+                f'/api/frames/{FRAME["id"]}/queue',
+                image_bytes(),
+                {
+                    'X-Studio-Token': '',
+                    'Authorization': 'Bearer secret-123',
+                    'Content-Type': 'image/png',
+                },
+            )
+            self.assertEqual(res3['item']['name'], 'image.png')
+            self.assertEqual(len(res3['queue']['items']), 3)
+        finally:
+            self.studio.api_token = original_token
 
 
 if __name__=='__main__': unittest.main()
