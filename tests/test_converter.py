@@ -13,6 +13,7 @@ from PIL import Image
 
 import convert_to_bin_spectra6 as converter
 from decode_bin import decode
+from image_background import extend_to_frame, flatten
 from threaded_function_runner import ThreadedFunctionRunner
 
 
@@ -31,8 +32,12 @@ class OrientationTests(unittest.TestCase):
                 frame_size = (12, 20) if orientation == 'portrait' else (20, 12)
                 for fit in ('crop', 'letterbox'):
                     with self.subTest(source=source_size, orientation=orientation, fit=fit):
-                        actual = converter.pad_to_frame(
-                            converter.scale_to_frame(source, fit, panel, orientation), panel, (0, 0, 0), orientation)
+                        scaled = converter.scale_to_frame(source.convert('RGBA'), fit, panel, orientation)
+                        actual = flatten(
+                            extend_to_frame(scaled, frame_size, fit == 'letterbox'),
+                            'solid',
+                            '#000000',
+                        )
                         if fit == 'crop':
                             # Same whole-pixel resize/center crop, in display coordinates.
                             ratio = max(frame_size[0] / source.width, frame_size[1] / source.height)

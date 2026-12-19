@@ -4,6 +4,7 @@ import json
 import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
+import frame_api
 import upload
 
 
@@ -17,27 +18,27 @@ class BatteryTests(unittest.TestCase):
     def test_one_get_and_both_charge_states_including_zero(self):
         for percent, charging in [(73,True),(0,False),(100,None),(42.5,False)]:
             response=self.response(json.dumps({'battery':{'percent':percent,'charging':charging}}).encode())
-            with patch('upload.urllib.request.urlopen',return_value=response) as get:
-                battery=upload.read_battery('frame.local:8080')
+            with patch('frame_api.urllib.request.urlopen',return_value=response) as get:
+                battery=frame_api.read_battery('frame.local:8080')
                 self.assertEqual(battery,dict(percent=percent,charging=charging))
                 get.assert_called_once()
                 self.assertEqual(get.call_args.args[0].full_url,'http://frame.local:8080/api/info')
                 self.assertEqual(get.call_args.args[0].get_method(),'GET')
                 self.assertEqual(get.call_args.kwargs['timeout'],2)
-                self.assertIn(f'{percent:g}%',upload.battery_message(battery))
-                self.assertEqual(' · charging' in upload.battery_message(battery),charging is True)
+                self.assertIn(f'{percent:g}%',frame_api.battery_message(battery))
+                self.assertEqual(' · charging' in frame_api.battery_message(battery),charging is True)
 
     def test_missing_invalid_or_unreachable_is_not_zero(self):
         bodies=[b'no JSON',b'[]',b'{}',b'{"battery":null}',b'x'*65537]
         for percent in [None,True,'80',-1,101,float('nan'),10**400]:
             bodies.append(json.dumps({'battery':{'percent':percent}}).encode())
         for body in bodies:
-            with patch('upload.urllib.request.urlopen',return_value=self.response(body)) as get:
-                self.assertIsNone(upload.read_battery('frame'))
+            with patch('frame_api.urllib.request.urlopen',return_value=self.response(body)) as get:
+                self.assertIsNone(frame_api.read_battery('frame'))
                 get.assert_called_once()
         for error in [TimeoutError(),urllib.error.URLError('sleeping'),urllib.error.HTTPError('http://frame',404,'Missing',{},io.BytesIO())]:
-            with patch('upload.urllib.request.urlopen',side_effect=error) as get:
-                self.assertIsNone(upload.read_battery('frame'))
+            with patch('frame_api.urllib.request.urlopen',side_effect=error) as get:
+                self.assertIsNone(frame_api.read_battery('frame'))
                 get.assert_called_once()
 
     def test_cli_only_reads_after_accepted_upload(self):

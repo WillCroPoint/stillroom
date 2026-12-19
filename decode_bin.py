@@ -19,6 +19,8 @@ import webbrowser
 import numpy as np
 from PIL import Image
 
+from panels import PANELS
+
 # Both panels use these 4-bit device codes (0x4 is unused).
 CODE2RGB = {
     0x0: (0, 0, 0),        # black
@@ -42,11 +44,13 @@ def unpack(data):
 def decode(path):
     """Return (portrait RGB image, device-code array) for either supported panel."""
     data = np.frombuffer(Path(path).read_bytes(), dtype=np.uint8)
-    if data.size == 960000:
+    panel_133 = PANELS['133']
+    panel_315 = PANELS['315']
+    if data.size == panel_133.bin_size:
         # EL133UF1: all left-half rows, then all right-half rows.
         halves = unpack(data.reshape(2, 1600, 300))
         codes = np.concatenate(halves, axis=1)
-    elif data.size == 2304000:
+    elif data.size == panel_315.bin_size:
         # EL315: two groups of four ICs, bottom half first. Each block
         # row walks upward through a pair of image columns.
         blocks = data.reshape(2, 4, 720, 400)
@@ -61,8 +65,8 @@ def decode(path):
         codes = np.flipud(np.concatenate(halves, axis=0))
     else:
         raise ValueError(
-            f"{path}: expected 960000 bytes (13.3-inch, 1200x1600) or "
-            f"2304000 bytes (31.5-inch, 1440x2560), got {data.size}"
+            f"{path}: expected {panel_133.bin_size} bytes (13.3-inch, {panel_133.width}x{panel_133.height}) or "
+            f"{panel_315.bin_size} bytes (31.5-inch, {panel_315.width}x{panel_315.height}), got {data.size}"
         )
 
     invalid = np.setdiff1d(np.unique(codes), list(CODE2RGB))

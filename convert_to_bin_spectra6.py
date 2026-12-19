@@ -19,6 +19,7 @@ from PIL import Image, ImageOps
 from color_profiles import DEFAULT_PROFILE, PROFILES, enhance_image
 import argparse
 from image_background import extend_to_frame, flatten, gradient_colors, background_color
+from panels import DEFAULT_PANEL, PANELS as PANEL_SPECS, PanelSpec
 from threaded_function_runner import ThreadedFunctionRunner
 
 # HEIC support is optional: only enabled if pillow-heif is installed. JPEG/PNG/etc
@@ -50,9 +51,9 @@ WHITE_CODE = 0x1
 # Letterbox border colors, selectable with --letterbox.
 LETTERBOX_COLORS = {'black': (0, 0, 0), 'white': (255, 255, 255)}
 
-# Scale an (already EXIF-corrected, RGB) image to its final on-panel pixel size.
+# Scale an (already EXIF-corrected, RGBA) image to its final on-panel pixel size.
 # Under 'crop' this returns exactly the panel frame; under letterbox it
-# returns the picture alone, which pad_to_frame later centers on the frame.
+# returns the picture alone, which extend_to_frame later centers on the frame.
 # Kept separate from padding so enhancement runs on the picture only — see
 # process_image.
 def scale_to_frame(image, fit, panel, orientation="portrait"):
@@ -76,26 +77,11 @@ def scale_to_frame(image, fit, panel, orientation="portrait"):
         return resized.crop((left, top, left + target_width, top + target_height))
 
     # 'letterbox': scale to fit entirely inside
-    # the frame, no cropping. Any leftover space becomes bars in pad_to_frame.
+    # the frame, no cropping. Any leftover space becomes bars in extend_to_frame.
     scale_ratio = min(target_width / width, target_height / height)
     resized_width = max(1, int(round(width * scale_ratio)))
     resized_height = max(1, int(round(height * scale_ratio)))
     return img.resize((resized_width, resized_height), Image.LANCZOS)
-
-
-# Center the scaled picture on the panel frame, padding any remainder with
-# letterbox_rgb. A no-op when the picture already fills the frame (e.g. --fit crop).
-def pad_to_frame(image, panel, letterbox_rgb, orientation="portrait"):
-    width, height = panel.width, panel.height
-    if orientation == 'landscape':
-        width, height = height, width
-    if image.size == (width, height):
-        return image
-
-    framed = Image.new('RGB', (width, height), letterbox_rgb)
-    framed.paste(image, ((width - image.width) // 2,
-                         (height - image.height) // 2))
-    return framed
 
 
 # Pack device codes into the EL133UF1 (13.3") .bin layout.
@@ -164,27 +150,30 @@ def pack_el315(color_code_array):
     return np.concatenate([block.ravel() for block in blocks]).astype(np.uint8)
 
 
-# A supported screen: its portrait frame, its exact .bin size, and its packer.
-class Panel:
-    def __init__(self, key, label, width, height, bin_size, packer):
-        self.key = key
-        self.label = label
-        self.width = width
-        self.height = height
-        self.bin_size = bin_size
+# A supported screen: its panel spec from panels.py paired with its .bin packer.
+class Panel(PanelSpec):
+    def __init__(self, key, label, width, height, bin_size, packer, short_label='', file_tag='s6'):
+        super().__init__(key, label, short_label or label, width, height, bin_size, file_tag)
         self.packer = packer
 
-    # Output filename suffix, e.g. '_1200x1600_s6.bin'.
-    @property
-    def suffix(self):
-        return f'_{self.width}x{self.height}_s6.bin'
 
-
-PANELS = {
-    '133': Panel('133', 'Spectra 6 13.3" / EL133UF1', 1200, 1600, 960000, pack_el133uf1),
-    '315': Panel('315', 'Spectra 6 31.5" / EL315', 1440, 2560, 2304000, pack_el315),
+_PACKERS = {
+    '133': pack_el133uf1,
+    '315': pack_el315,
 }
-DEFAULT_PANEL = '133'
+PANELS = {
+    key: Panel(
+        spec.key,
+        spec.label,
+        spec.width,
+        spec.height,
+        spec.bin_size,
+        _PACKERS[key],
+        short_label=spec.short_label,
+        file_tag=spec.file_tag,
+    )
+    for key, spec in PANEL_SPECS.items()
+}
 
 
 # Pack the per-pixel index array into the given panel's .bin format.

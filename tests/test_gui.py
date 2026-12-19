@@ -121,7 +121,9 @@ class GUIServerTests(unittest.TestCase):
     def test_end_to_end_and_failed_transfer(self):
         config=self.request('/api/config',{'version':1,'frames':[FRAME]})
         self.assertEqual(json.loads(self.studio.config_path.read_text()),config)
-        self.assertEqual(self.request('/api/state')['config'],config)
+        state=self.request('/api/state')
+        self.assertEqual(state['config'],config)
+        self.assertEqual(state['panels'],gui.panel_options())
         source=self.request('/api/images',image_bytes(),{'X-Filename':'photo.png'})
         self.assertEqual((source['width'],source['height']),(120,80))
         job=self.request('/api/convert',dict(source_id=source['id'],frame_id=FRAME['id'],settings={}))

@@ -25,7 +25,8 @@ from image_background import extend_to_frame, flatten, gradient_colors, has_tran
 from PIL import Image, ImageOps
 import convert_to_bin_spectra6 as converter
 from decode_bin import decode
-from upload import upload_bin, read_battery, battery_message
+from frame_api import battery_message, read_battery, upload_bin, upload_error
+from panels import panel_options
 
 ROOT = Path(__file__).resolve().parent
 MAX_UPLOAD = 60 * 1024 * 1024
@@ -281,12 +282,9 @@ class Studio:
             status, body = upload_bin(frame['host'], self.root / key / 'image.bin', screen=frame['screen'])
             if not 200 <= status < 300:
                 raise ValueError(f'HTTP {status}: {body}')
-            try:
-                reply = json.loads(body)
-            except ValueError:
-                reply = {}
-            if isinstance(reply, dict) and (reply.get('error') or reply.get('success') is False or reply.get('status') in ('error', 'failed')):
-                raise ValueError(str(reply))
+            rejection = upload_error(body)
+            if rejection is not None:
+                raise ValueError(rejection)
             message = f'Image accepted by {frame["name"]} (HTTP {status}). The frame may still be rendering.'
             battery = read_battery(frame['host'])
             message += ' ' + battery_message(battery)
@@ -344,8 +342,17 @@ class Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             if path == '/api/state':
                 with self.studio.lock:
-                    return self.reply(dict(config=self.studio.config, token=self.studio.token,
-                                           dithers=converter.dither_options(), default_dither=converter.DEFAULT_DITHER, heic=converter.HEIC_SUPPORTED, profiles=converter.PROFILES, default_profile=converter.DEFAULT_PROFILE, config_path=str(self.studio.config_path)))
+                    return self.reply(dict(
+                        config=self.studio.config,
+                        token=self.studio.token,
+                        panels=panel_options(),
+                        dithers=converter.dither_options(),
+                        default_dither=converter.DEFAULT_DITHER,
+                        heic=converter.HEIC_SUPPORTED,
+                        profiles=converter.PROFILES,
+                        default_profile=converter.DEFAULT_PROFILE,
+                        config_path=str(self.studio.config_path),
+                    ))
             if path.startswith('/api/jobs/'):
                 with self.studio.lock:
                     job = self.studio.jobs.get(path.rsplit('/', 1)[-1])
