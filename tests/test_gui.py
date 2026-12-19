@@ -82,6 +82,42 @@ class GUIImageTests(unittest.TestCase):
             self.assertEqual(gui.validate_host(host),host)
         with self.assertRaises(gui.APIError): gui.validate_frames({'version':1,'frames':[FRAME,FRAME]})
 
+    def test_frame_status_persistence_pruning_and_corruption_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config_path = root / 'frames.json'
+            status_path = root / 'frame_status.json'
+            studio = gui.Studio(config_path)
+            try:
+                studio.save_config({'version': 1, 'frames': [FRAME]})
+                saved = studio.record_battery(FRAME['id'], {'percent': 82, 'charging': False})
+                self.assertEqual(saved['battery'], {'percent': 82, 'charging': False})
+                self.assertTrue(saved['checked_at'].endswith('Z'))
+                self.assertTrue(status_path.exists())
+                # Failed read must keep the last known reading intact.
+                kept = studio.record_battery(FRAME['id'], None)
+                self.assertEqual(kept, saved)
+            finally:
+                studio.close()
+
+            reloaded = gui.Studio(config_path)
+            try:
+                self.assertEqual(reloaded.frame_status['frames'][FRAME['id']], saved)
+                # Removing the frame prunes its stale status entry.
+                reloaded.save_config({'version': 1, 'frames': []})
+                self.assertEqual(reloaded.frame_status['frames'], {})
+                self.assertEqual(json.loads(status_path.read_text())['frames'], {})
+            finally:
+                reloaded.close()
+
+            # Corrupted frame_status.json never breaks startup.
+            status_path.write_text('{not valid json')
+            corrupted = gui.Studio(config_path)
+            try:
+                self.assertEqual(corrupted.frame_status, {'version': 1, 'frames': {}})
+            finally:
+                corrupted.close()
+
 
 class GUIServerTests(unittest.TestCase):
     @classmethod
@@ -139,6 +175,8 @@ class GUIServerTests(unittest.TestCase):
             sent=self.wait_job(job['id'])
             self.assertEqual(sent['status'],'sent')
             self.assertIn('Battery: 73% · charging',sent['message'])
+            self.assertEqual(sent['frame_status']['battery'], {'percent': 73, 'charging': True})
+            self.assertEqual(self.request('/api/state')['frame_status'][FRAME['id']]['battery'], {'percent': 73, 'charging': True})
             battery.assert_called_once_with(FRAME['host'])
             self.assertEqual(send.call_args.args[0],FRAME['host'])
         with patch('gui.read_battery') as battery, patch('gui.upload_bin',side_effect=OSError('Frame offline')):
@@ -153,7 +191,26 @@ class GUIServerTests(unittest.TestCase):
             sent=self.wait_job(job['id'])
             self.assertEqual(sent['status'],'sent')
             self.assertIn('Battery level unavailable',sent['message'])
+            # Unreachable frame after upload keeps the previous known battery reading.
+            self.assertEqual(sent['frame_status']['battery'], {'percent': 73, 'charging': True})
             battery.assert_called_once()
+        with patch('gui.read_battery', return_value={'percent': 61, 'charging': False}) as battery:
+            refreshed = self.request(f'/api/frames/{FRAME["id"]}/battery', {})
+            self.assertTrue(refreshed['ok'])
+            self.assertEqual(refreshed['status']['battery'], {'percent': 61, 'charging': False})
+            battery.assert_called_once_with(FRAME['host'])
+        with patch('gui.read_battery', return_value=None):
+            asleep = self.request(f'/api/frames/{FRAME["id"]}/battery', {})
+            self.assertFalse(asleep['ok'])
+            self.assertEqual(asleep['status']['battery'], {'percent': 61, 'charging': False})
+        with self.assertRaises(HTTPError) as error:
+            self.request('/api/frames/nonexistent/battery', {})
+        self.assertEqual(error.exception.code, 400)
+        error.exception.close()
+        with self.assertRaises(HTTPError) as error:
+            self.request(f'/api/frames/{FRAME["id"]}/battery', {}, {'X-Studio-Token': ''})
+        self.assertEqual(error.exception.code, 403)
+        error.exception.close()
         self.request('/api/config',{'version':1,'frames':[dict(FRAME,orientation='portrait')]})
         with self.assertRaises(HTTPError) as error:
             self.request('/api/send',dict(job_id=job['id'],frame_id=FRAME['id']))

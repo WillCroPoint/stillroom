@@ -14,7 +14,24 @@
     <div class="intro"><div><p class="eyebrow">YOUR FRAME. YOUR PERSPECTIVE.</p><h1>A little art, closer to home.</h1><p>Choose a frame, find your crop, and make it yours.</p></div><span class="edition">NO CLOUD.<br>JUST YOUR FRAIMIC CANVAS.</span></div>
     <section class="frame-bar" aria-label="Selected frame">
       <div class="frame-symbol" aria-hidden="true">▣</div><div class="frame-select"><label for="frame-select">YOUR FRAME</label><div class="frame-choice"><span id="frame-name-width" aria-hidden="true">Add your first frame</span><select id="frame-select"><option value="">Add your first frame</option></select></div></div>
-      <p id="frame-details">A friendly name. A local address. Your favourite wall.</p><button id="manage-frames" class="secondary">Manage frames</button>
+      <p id="frame-details">A friendly name. A local address. Your favourite wall.</p>
+      <div class="frame-bar-actions">
+        <div id="battery-pill" class="battery-pill is-unknown" hidden>
+          <span id="battery-icon" class="battery-icon" aria-hidden="true"></span>
+          <span id="battery-readout"></span>
+          <span class="pill-sep" aria-hidden="true"></span>
+          <button id="refresh-battery" type="button" class="refresh-battery" title="Check battery now (frame must be awake)" aria-label="Check battery now">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.8h-2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+        <button id="manage-frames" class="secondary">Manage frames</button>
+      </div>
+      <div id="frame-notice" class="frame-notice" role="status" aria-live="polite" hidden>
+        <span id="frame-notice-text"></span>
+        <button id="dismiss-frame-notice" type="button" class="text-button">Dismiss</button>
+      </div>
     </section>
     <section id="frame-manager" class="panel manager" hidden>
       <div class="section-heading"><div><p class="eyebrow">YOUR COLLECTION</p><h2>Frames at home</h2></div><button id="close-manager" class="text-button">Close</button></div>

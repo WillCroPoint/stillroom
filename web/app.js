@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 
 const state = {
   config: { version: 1, frames: [] },
+  frameStatus: {},
   token: '',
   panels: {},
   profiles: {},
@@ -15,6 +16,7 @@ const state = {
   y: 0.5,
   job: null,
   busy: false,
+  checkingBattery: false,
   drag: null,
 };
 
@@ -30,6 +32,163 @@ const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 function notify(message, kind = '') {
   $('status').textContent = message;
   $('status').className = kind;
+}
+
+function showFrameNotice(message, kind = '') {
+  $('frame-notice-text').textContent = message;
+  $('frame-notice').className = kind ? `frame-notice ${kind}` : 'frame-notice';
+  $('frame-notice').hidden = false;
+}
+
+function hideFrameNotice() {
+  $('frame-notice').hidden = true;
+}
+
+function formatAge(isoString, compact = false) {
+  const timestamp = Date.parse(isoString);
+  if (!Number.isFinite(timestamp)) {
+    return compact ? '—' : 'unknown time';
+  }
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (seconds < 60) {
+    return compact ? 'now' : 'just now';
+  }
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) {
+    return compact ? `${minutes}m ago` : `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} ago`;
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    return compact ? `${hours}h ago` : `${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
+  }
+  const days = Math.floor(hours / 24);
+  if (days < 30) {
+    return compact ? `${days}d ago` : `${days} ${days === 1 ? 'day' : 'days'} ago`;
+  }
+  const months = Math.floor(days / 30);
+  if (months < 12) {
+    return compact ? `${months}mo ago` : `${months} ${months === 1 ? 'month' : 'months'} ago`;
+  }
+  const years = Math.floor(days / 365);
+  return compact ? `${years}y ago` : `${years} ${years === 1 ? 'year' : 'years'} ago`;
+}
+
+function formatExactDate(isoString) {
+  const timestamp = Date.parse(isoString);
+  if (!Number.isFinite(timestamp)) {
+    return '';
+  }
+  try {
+    return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(timestamp));
+  } catch {
+    return isoString;
+  }
+}
+
+function batterySvg(battery) {
+  if (!battery) {
+    return (
+      '<svg width="20" height="11" viewBox="0 0 22 12" fill="none" aria-hidden="true">' +
+      '<rect x="0.75" y="1" width="18" height="10" rx="2.2" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2 2"/>' +
+      '<path d="M20.5 4.2v3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+      '</svg>'
+    );
+  }
+  const pct = clamp(Number(battery.percent), 0, 100);
+  const fillWidth = Math.max(1.5, (14 * pct) / 100);
+  const fillColor = battery.charging === true ? '#416346' : (pct <= 20 ? '#a53829' : '#416346');
+  const bolt = battery.charging === true
+    ? '<path d="M10.5 2.1L7.6 6.3h2.2l-.6 3.6 3-4.2H10l.5-3.6z" fill="#fffdfa"/>'
+    : '';
+  return (
+    '<svg width="20" height="11" viewBox="0 0 22 12" fill="none" aria-hidden="true">' +
+    '<rect x="0.75" y="1" width="18" height="10" rx="2.2" stroke="currentColor" stroke-width="1.25"/>' +
+    `<rect x="2.75" y="3" width="${fillWidth.toFixed(1)}" height="6" rx="1" fill="${fillColor}"/>` +
+    '<path d="M20.5 4.2v3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
+    bolt +
+    '</svg>'
+  );
+}
+
+function renderBattery() {
+  const f = frame();
+  const pill = $('battery-pill');
+  if (!f) {
+    pill.hidden = true;
+    return;
+  }
+  pill.hidden = false;
+  const entry = state.frameStatus[f.id] || null;
+  const battery = entry?.battery || null;
+  const isCharging = battery?.charging === true;
+  const isLow = Boolean(battery) && !isCharging && battery.percent <= 20;
+
+  pill.classList.toggle('is-unknown', !battery);
+  pill.classList.toggle('is-charging', isCharging);
+  pill.classList.toggle('is-low', isLow);
+
+  $('battery-icon').innerHTML = batterySvg(battery);
+  const readout = $('battery-readout');
+  readout.replaceChildren();
+
+  if (!battery) {
+    const label = document.createElement('span');
+    label.className = 'battery-age';
+    label.textContent = 'Battery —';
+    readout.append(label);
+    pill.title = 'Battery not checked yet. Tap your frame to wake it, then click refresh.';
+  } else {
+    const pct = document.createElement('span');
+    pct.className = 'battery-pct';
+    pct.textContent = `${Number(battery.percent)}%`;
+    const age = document.createElement('span');
+    age.className = 'battery-age';
+    age.textContent = ` · ${formatAge(entry.checked_at, true)}`;
+    readout.append(pct, age);
+
+    const exact = formatExactDate(entry.checked_at);
+    const fullAge = formatAge(entry.checked_at, false);
+    const chargeText = isCharging ? ' (charging)' : '';
+    pill.title = `${Number(battery.percent)}%${chargeText} — checked ${fullAge}${exact ? ` (${exact})` : ''}`;
+  }
+
+  $('refresh-battery').classList.toggle('spinning', state.checkingBattery);
+  $('refresh-battery').disabled = state.busy || state.checkingBattery;
+}
+
+function renderManagerStatus(statusEl, frameId) {
+  statusEl.replaceChildren();
+  const entry = frameId ? state.frameStatus[frameId] : null;
+  const battery = entry?.battery || null;
+  const isCharging = battery?.charging === true;
+  const isLow = Boolean(battery) && !isCharging && battery.percent <= 20;
+
+  statusEl.classList.toggle('is-low', isLow);
+  statusEl.classList.toggle('is-charging', isCharging);
+
+  const icon = document.createElement('span');
+  icon.className = 'battery-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = batterySvg(battery);
+  statusEl.append(icon);
+
+  const text = document.createElement('span');
+  if (!battery) {
+    text.textContent = 'Battery not checked yet';
+  } else {
+    const pct = document.createElement('strong');
+    pct.textContent = `${Number(battery.percent)}%`;
+    const exact = formatExactDate(entry.checked_at);
+    const fullAge = formatAge(entry.checked_at, false);
+    text.append(
+      'Last known battery: ',
+      pct,
+      isCharging ? ' · charging' : '',
+      ` · checked ${fullAge}`,
+      exact ? ` (${exact})` : ''
+    );
+  }
+  statusEl.append(text);
 }
 
 async function api(path, body, extra = {}) {
@@ -60,6 +219,7 @@ function refreshControls() {
   document.querySelectorAll('button, select, input').forEach(el => {
     el.disabled = state.busy;
   });
+  $('refresh-battery').disabled = state.busy || state.checkingBattery || !frame();
   $('convert').disabled = state.busy || !state.source || !frame() || !$('frame-manager').hidden;
   $('send').disabled = state.busy || !state.job || !$('frame-manager').hidden;
 
@@ -251,6 +411,8 @@ function selectedFrameChanged() {
   try {
     localStorage.setItem('fraimic-frame', f?.id || '');
   } catch {}
+  hideFrameNotice();
+  renderBattery();
   resetCrop();
   invalidate();
   refreshControls();
@@ -272,6 +434,9 @@ function renderFrames(selected) {
 }
 
 function addFrameRow(item = {}) {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'frame-item';
+
   const row = document.createElement('div');
   row.className = 'frame-row';
   row.dataset.id = item.id || '';
@@ -295,11 +460,20 @@ function addFrameRow(item = {}) {
   }
 
   row.querySelector('button').onclick = () => {
-    row.remove();
+    wrapper.remove();
     invalidate();
   };
   row.addEventListener('input', () => invalidate());
-  $('frame-list').append(row);
+  wrapper.append(row);
+
+  if (item.id) {
+    const statusLine = document.createElement('div');
+    statusLine.className = 'frame-row-status';
+    renderManagerStatus(statusLine, item.id);
+    wrapper.append(statusLine);
+  }
+
+  $('frame-list').append(wrapper);
 }
 
 function openManager() {
@@ -337,6 +511,12 @@ $('save-frames').onclick = async () => {
   setBusy(true);
   try {
     state.config = await api('/api/config', { version: 1, frames });
+    const validIds = new Set(state.config.frames.map(f => f.id));
+    for (const id of Object.keys(state.frameStatus)) {
+      if (!validIds.has(id)) {
+        delete state.frameStatus[id];
+      }
+    }
     $('frame-manager').hidden = true;
     renderFrames(selected);
     notify('Frames saved. Choose a photo to begin.', 'success');
@@ -348,6 +528,42 @@ $('save-frames').onclick = async () => {
 };
 
 $('frame-select').onchange = selectedFrameChanged;
+$('dismiss-frame-notice').onclick = hideFrameNotice;
+$('refresh-battery').onclick = async () => {
+  const f = frame();
+  if (!f || state.busy || state.checkingBattery) {
+    return;
+  }
+  state.checkingBattery = true;
+  hideFrameNotice();
+  renderBattery();
+  try {
+    const result = await api('/api/frames/' + encodeURIComponent(f.id) + '/battery', {});
+    if (result.status) {
+      state.frameStatus[result.frame_id] = result.status;
+    }
+    if (frame()?.id === result.frame_id) {
+      if (result.ok) {
+        showFrameNotice(result.message, 'success');
+      } else if (result.status) {
+        const ago = formatAge(result.status.checked_at, false);
+        showFrameNotice(
+          `${result.message} Last known: ${Number(result.status.battery.percent)}% (${ago}).`,
+          'warn'
+        );
+      } else {
+        showFrameNotice(result.message, 'warn');
+      }
+    }
+  } catch (error) {
+    if (frame()?.id === f.id) {
+      showFrameNotice(error.message, 'error');
+    }
+  } finally {
+    state.checkingBattery = false;
+    renderBattery();
+  }
+};
 
 const chooseFile = () => {
   if (!state.busy) {
@@ -659,6 +875,10 @@ $('send').onclick = async () => {
     if (job.status !== 'sent') {
       throw new Error(job.message);
     }
+    if (job.frame_status) {
+      state.frameStatus[job.frame.id] = job.frame_status;
+      renderBattery();
+    }
     notify(job.message, 'success');
     $('send').innerHTML = 'Send again <span>↗</span>';
   } catch (error) {
@@ -672,6 +892,7 @@ $('send').onclick = async () => {
   try {
     const data = await api('/api/state');
     state.config = data.config;
+    state.frameStatus = data.frame_status || {};
     state.token = data.token;
     state.panels = data.panels;
     state.profiles = data.profiles;
@@ -712,3 +933,6 @@ $('send').onclick = async () => {
     notify(error.message, 'error');
   }
 })();
+
+// Keep relative timestamps fresh while the page stays open (local math only, no network calls).
+setInterval(renderBattery, 60000);

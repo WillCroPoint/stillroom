@@ -229,6 +229,7 @@ __marimo__/
 
 # Local frame addresses and names
 frames.json
+frame_status.json
 
 # Local environment overrides; keep shareable examples trackable
 .env.*

@@ -2,6 +2,7 @@
 """Single-page local Fraimic editor. No web framework or JavaScript build required."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html import escape
 import ipaddress
@@ -164,11 +165,56 @@ def convert_job(source_path, directory, frame, settings):
     return target.stat().st_size
 
 
+def write_json_atomic(path, payload, prefix='.stillroom-'):
+    """Write JSON via temporary file + atomic replace to avoid partial writes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix=prefix, suffix='.json', delete=False, encoding='utf-8') as f:
+        temporary = Path(f.name)
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        f.write('\n')
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def load_frame_status(path):
+    """Load persisted runtime frame status; fall back cleanly if missing or corrupted."""
+    empty = {'version': 1, 'frames': {}}
+    if not path.exists():
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('frames'), dict):
+        return empty
+    cleaned = {}
+    for frame_id, entry in data['frames'].items():
+        if not isinstance(frame_id, str) or not isinstance(entry, dict):
+            continue
+        battery = entry.get('battery')
+        checked_at = entry.get('checked_at')
+        if not isinstance(battery, dict) or not isinstance(checked_at, str) or not checked_at:
+            continue
+        percent = battery.get('percent')
+        if type(percent) not in (int, float) or not 0 <= percent <= 100 or not math.isfinite(percent):
+            continue
+        charging = battery.get('charging')
+        cleaned[frame_id] = {
+            'battery': {'percent': percent, 'charging': charging if type(charging) is bool else None},
+            'checked_at': checked_at,
+        }
+    return {'version': 1, 'frames': cleaned}
+
+
 class Studio:
     def __init__(self, config_path, app_name=DEFAULT_APP_NAME):
         self.app_name = app_name
         self.config_path = Path(config_path)
+        self.status_path = self.config_path.with_name('frame_status.json')
         self.config = validate_frames(json.loads(self.config_path.read_text())) if self.config_path.exists() else {'version': 1, 'frames': []}
+        self.frame_status = load_frame_status(self.status_path)
         self.temp = tempfile.TemporaryDirectory(prefix='fraimic-studio-')
         self.root = Path(self.temp.name)
         self.token = secrets.token_urlsafe(32)
@@ -185,18 +231,55 @@ class Studio:
     def save_config(self, data):
         config = validate_frames(data)
         with self.lock:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            # Atomic replace prevents partial JSON if interrupted during saving.
-            with tempfile.NamedTemporaryFile('w', dir=self.config_path.parent, prefix='.frames-', suffix='.json', delete=False) as f:
-                temporary = Path(f.name)
-                json.dump(config, f, indent=2, ensure_ascii=False)
-                f.write('\n')
-            try:
-                temporary.replace(self.config_path)
-            finally:
-                temporary.unlink(missing_ok=True)
+            write_json_atomic(self.config_path, config, prefix='.frames-')
             self.config = config
+            valid_ids = {item['id'] for item in config['frames']}
+            pruned = {k: v for k, v in self.frame_status['frames'].items() if k in valid_ids}
+            if pruned != self.frame_status['frames']:
+                self.frame_status = {'version': 1, 'frames': pruned}
+                if self.status_path.exists() or pruned:
+                    write_json_atomic(self.status_path, self.frame_status, prefix='.frame-status-')
         return config
+
+    def record_battery(self, frame_id, battery):
+        """Persist a valid battery reading; never erase the last known value on failure."""
+        with self.lock:
+            if battery is None:
+                existing = self.frame_status['frames'].get(frame_id)
+                return dict(existing) if existing else None
+            entry = {
+                'battery': {
+                    'percent': battery['percent'],
+                    'charging': battery['charging'],
+                },
+                'checked_at': datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z'),
+            }
+            self.frame_status['frames'][frame_id] = entry
+            write_json_atomic(self.status_path, self.frame_status, prefix='.frame-status-')
+            return dict(entry)
+
+    def refresh_battery(self, frame_id):
+        """On-demand GET /api/info for one saved frame; never polls in the background."""
+        frame = self.frame(frame_id)
+        battery = read_battery(frame['host'])
+        if battery is not None:
+            entry = self.record_battery(frame['id'], battery)
+            return {
+                'ok': True,
+                'frame_id': frame['id'],
+                'status': entry,
+                'message': f'Battery updated from {frame["name"]}: {battery["percent"]:g}%'
+                           f'{" · charging" if battery["charging"] is True else ""}.',
+            }
+        with self.lock:
+            cached = self.frame_status['frames'].get(frame['id'])
+            cached = dict(cached) if cached else None
+        return {
+            'ok': False,
+            'frame_id': frame['id'],
+            'status': cached,
+            'message': f'{frame["name"]} appears asleep — tap the frame to wake it, then try again.',
+        }
 
     def frame(self, key):
         for frame in self.config['frames']:
@@ -278,6 +361,7 @@ class Studio:
     def transfer(self, key):
         frame = self.jobs[key]['frame']
         battery = None
+        frame_status = None
         try:
             status, body = upload_bin(frame['host'], self.root / key / 'image.bin', screen=frame['screen'])
             if not 200 <= status < 300:
@@ -287,6 +371,7 @@ class Studio:
                 raise ValueError(rejection)
             message = f'Image accepted by {frame["name"]} (HTTP {status}). The frame may still be rendering.'
             battery = read_battery(frame['host'])
+            frame_status = self.record_battery(frame['id'], battery)
             message += ' ' + battery_message(battery)
             state = 'sent'
         except urllib.error.HTTPError as exc:
@@ -296,7 +381,7 @@ class Studio:
         except Exception as exc:
             state, message = 'upload_error', f'Upload failed. Check that the frame is awake and on this network. {exc}'
         with self.lock:
-            self.jobs[key].update(status=state, message=message, battery=battery)
+            self.jobs[key].update(status=state, message=message, battery=battery, frame_status=frame_status)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -344,6 +429,7 @@ class Handler(BaseHTTPRequestHandler):
                 with self.studio.lock:
                     return self.reply(dict(
                         config=self.studio.config,
+                        frame_status=self.studio.frame_status['frames'],
                         token=self.studio.token,
                         panels=panel_options(),
                         dithers=converter.dither_options(),
@@ -409,7 +495,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/send':
                     result = self.studio.start_upload(data)
                 else:
-                    raise APIError('Not found.', 404)
+                    battery_match = re.fullmatch(r'/api/frames/([A-Za-z0-9_-]{1,80})/battery', path)
+                    if battery_match:
+                        result = self.studio.refresh_battery(battery_match[1])
+                    else:
+                        raise APIError('Not found.', 404)
             self.reply(result)
         except APIError as exc:
             self.reply({'error': str(exc)}, exc.status)
