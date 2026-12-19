@@ -118,7 +118,7 @@ Select the **Queue** tab at the top of the page to manage the selected frame's u
 
 Fraimic frames running firmware **`0.2.31` or newer** support a local wake schedule (`/api/wake-schedule`). Older firmware versions are detected automatically and flagged with an update notice.
 
-- **Fixed time:** choose a daily wake time (in your local time) and which days of the week the frame should wake.
+- **Fixed time:** choose up to 5 daily wake times (in your local time) and which days of the week the frame should wake.
 - **Every X hours:** wake at regular intervals (1 to 24 hours, aligned to the frame's clock) on the selected days.
 - **Clock offset & daylight saving:** Stillroom reads the frame's internal clock automatically and translates your local wake times as needed. If your machine's or frame's daylight saving offset changes, Stillroom detects the drift and re-syncs the schedule at the next wake. Click the green **Synced · Next wake** pill to inspect the next five upcoming wake times in your local time.
 - **First sync & offline frames:** if the frame is asleep when you click **Save & sync**, your settings are saved locally as *Pending sync*. For a frame that does not yet have a wake schedule enabled, tap it once to wake it and click **Sync now** so it learns its first wake time. Later edits sync automatically at the next wake or manual upload.

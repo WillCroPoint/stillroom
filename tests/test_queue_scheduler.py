@@ -180,6 +180,48 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(res['schedule']['pending_sync'])
         self.assertEqual(recorded, [('living', {'percent': 71, 'charging': False})])
 
+    def test_validate_multiple_times_sorted_and_capped_at_five(self):
+        v = validate_schedule_input({
+            'enabled': True,
+            'mode': 'fixed',
+            'times': ['21:00', '08:00', '14:30', '08:00'],
+            'weekdays': ['mon', 'fri'],
+        })
+        self.assertEqual(v['times'], ['08:00', '14:30', '21:00'])
+        with self.assertRaises(ValueError):
+            validate_schedule_input({
+                'enabled': True,
+                'mode': 'fixed',
+                'times': ['08:00', '10:00', '12:00', '14:00', '16:00', '18:00'],
+                'weekdays': ['mon'],
+            })
+
+    def test_scheduler_retries_transient_upload_failure(self):
+        item_bin = self.root / 'src.bin'
+        item_png = self.root / 'src.png'
+        item_bin.write_bytes(b'\x00' * 10)
+        item_png.write_bytes(b'PNG')
+        self.store.add_item('living', item_bin, item_png, name='a.png', screen='315', orientation='landscape', keep=False)
+        self.store.update_schedule('living', {'enabled': True, 'mode': 'fixed', 'times': ['08:00']})
+        sched = scheduler.WakeScheduler(lambda: [self.frame], self.store)
+        wake_dt = datetime.now(timezone.utc)
+        attempts = []
+
+        def fake_upload(host, bin_path, screen=None):
+            attempts.append(len(attempts) + 1)
+            if len(attempts) == 1:
+                raise OSError('frame busy')
+            return 200, '{"status":"rendering"}'
+
+        with patch.object(scheduler, 'UPLOAD_RETRY_SECONDS', 0.01), \
+             patch('scheduler.read_info', return_value={'battery': {'percent': 80, 'charging': False}, 'firmware_version': '0.2.31', 'local_time': '2026-12-19T12:00:00'}), \
+             patch('scheduler.upload_bin', side_effect=fake_upload), \
+             patch('scheduler.read_wake_schedule', return_value={'next_wakes': ['2026-12-20T08:00:00+01:00'], 'max_idle': 120}):
+            sched._execute_window(self.frame, wake_dt, 120, False)
+
+        self.assertEqual(attempts, [1, 2])
+        self.assertEqual(self.store.get_frame('living')['items'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

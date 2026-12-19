@@ -11,6 +11,7 @@ Design goals:
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import sys
 from threading import Event, Lock, Thread
 
 from frame_api import (
@@ -24,6 +25,15 @@ from frame_api import (
     upload_error,
 )
 from frame_queue import utc_now_iso
+
+UPLOAD_RETRY_SECONDS = 20.0
+UPLOAD_MAX_ATTEMPTS = 4
+WAKE_POLL_SECONDS = 10.0
+
+
+def _log(message):
+    stamp = datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')
+    print(f'[{stamp}] [scheduler] {message}', file=sys.stderr, flush=True)
 
 
 def server_utc_offset_minutes(now=None):
@@ -454,7 +464,7 @@ class WakeScheduler:
             for frame, wake_dt, max_idle, is_fallback in self._collect_targets(now_utc):
                 fid = frame['id']
                 window_key = wake_dt.replace(microsecond=0).isoformat()
-                window_start = wake_dt - timedelta(seconds=5)
+                window_start = wake_dt
                 window_end = wake_dt + timedelta(seconds=max_idle)
                 with self._state_lock:
                     already_handled = window_key in self._handled_windows.get(fid, set())
@@ -475,7 +485,10 @@ class WakeScheduler:
 
     def _execute_window(self, frame, wake_dt, max_idle, is_fallback):
         fid = frame['id']
+        fname = frame['name']
         deadline = wake_dt + timedelta(seconds=max_idle)
+        label = 'DST fallback wake' if is_fallback else 'scheduled wake'
+        _log(f'{fname}: {label} window started (until +{max_idle}s).')
         try:
             info = None
             while not self._stop.is_set():
@@ -485,7 +498,7 @@ class WakeScheduler:
                 remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
                 if remaining <= 0:
                     break
-                self._stop.wait(timeout=min(12.0, remaining))
+                self._stop.wait(timeout=min(WAKE_POLL_SECONDS, remaining))
 
             if info is None:
                 # Frame did not answer during this window. If this was a primary
@@ -494,6 +507,9 @@ class WakeScheduler:
                 if not is_fallback and sched.get('enabled') and sched.get('mode') == 'fixed':
                     with self._state_lock:
                         self._dst_fallbacks.setdefault(fid, []).append(wake_dt + timedelta(hours=1))
+                    _log(f'{fname}: no response during wake window; scheduled +1h DST fallback probe.')
+                else:
+                    _log(f'{fname}: no response during {label} window.')
                 return
 
             # Frame is awake! Clear any pending DST fallbacks and record battery.
@@ -502,20 +518,44 @@ class WakeScheduler:
 
             if self._on_battery is not None and info.get('battery') is not None:
                 self._on_battery(fid, info['battery'])
+            batt = info.get('battery') or {}
+            batt_txt = f' (battery {batt["percent"]:g}%)' if 'percent' in batt else ''
+            _log(f'{fname}: awake{batt_txt}.')
 
-            # 1. Push the Next queued image if any.
+            # 1. Push the Next queued image if any (retry transiently within the wake window).
             item, bin_path = self._queue_store.peek_next(fid)
             if item is not None and bin_path is not None and bin_path.is_file():
-                if not item.get('screen') or item['screen'] == frame['screen']:
-                    try:
-                        status, body = upload_bin(frame['host'], bin_path, screen=frame['screen'])
-                        if 200 <= status < 300 and upload_error(body) is None:
-                            self._queue_store.advance_after_send(fid, item['id'])
-                            post_info = read_info(frame['host'], timeout=2)
-                            if post_info and self._on_battery and post_info.get('battery') is not None:
-                                self._on_battery(fid, post_info['battery'])
-                    except Exception:
-                        pass
+                if item.get('screen') and item['screen'] != frame['screen']:
+                    _log(f'{fname}: skipped "{item["name"]}" (panel mismatch: {item["screen"]} vs {frame["screen"]}).')
+                else:
+                    sent = False
+                    for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
+                        if self._stop.is_set():
+                            break
+                        try:
+                            status, body = upload_bin(frame['host'], bin_path, screen=frame['screen'])
+                            rejection = upload_error(body) if 200 <= status < 300 else f'HTTP {status}: {body[:160]}'
+                            if rejection is None:
+                                self._queue_store.advance_after_send(fid, item['id'])
+                                action = 'rotated (Keep)' if item['keep'] else 'removed (Once)'
+                                _log(f'{fname}: sent "{item["name"]}" on attempt {attempt} -> {action}.')
+                                post_info = read_info(frame['host'], timeout=2)
+                                if post_info and self._on_battery and post_info.get('battery') is not None:
+                                    self._on_battery(fid, post_info['battery'])
+                                sent = True
+                                break
+                            err_msg = rejection
+                        except Exception as exc:
+                            err_msg = str(exc)
+                        remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
+                        if attempt >= UPLOAD_MAX_ATTEMPTS or remaining <= 2:
+                            _log(f'{fname}: upload "{item["name"]}" failed on attempt {attempt} ({err_msg}); giving up for this wake.')
+                            break
+                        wait_s = min(UPLOAD_RETRY_SECONDS, remaining)
+                        _log(f'{fname}: upload "{item["name"]}" failed on attempt {attempt} ({err_msg}); retrying in {wait_s:.0f}s.')
+                        self._stop.wait(timeout=wait_s)
+                    if not sent and self._stop.is_set():
+                        _log(f'{fname}: upload "{item["name"]}" aborted (server stopping).')
 
             # 2. Check clock/DST drift or pending_sync, and refresh next_wakes.
             sched = self._queue_store.get_schedule(fid)
@@ -530,7 +570,9 @@ class WakeScheduler:
                 )
             )
             if sched.get('pending_sync') or offset_drifted:
-                sync_frame_schedule(frame, self._queue_store, on_battery=self._on_battery)
+                reason = 'DST/clock drift' if offset_drifted else 'pending sync'
+                res = sync_frame_schedule(frame, self._queue_store, on_battery=self._on_battery)
+                _log(f'{fname}: schedule re-sync ({reason}) -> {res.get("reason")}.')
             else:
                 try:
                     live_sched = read_wake_schedule(frame['host'], timeout=3)
@@ -541,8 +583,8 @@ class WakeScheduler:
                     if type(live_sched.get('max_idle')) is int and live_sched['max_idle'] > 0:
                         updates['max_idle'] = live_sched['max_idle']
                     self._queue_store.update_schedule(fid, updates)
-                except FrameAPIError:
-                    pass
+                except FrameAPIError as exc:
+                    _log(f'{fname}: could not refresh next_wakes ({exc}).')
         finally:
             with self._state_lock:
                 self._in_flight.discard(fid)

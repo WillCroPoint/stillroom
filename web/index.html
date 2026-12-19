@@ -114,11 +114,14 @@
             <div id="sched-controls" class="sched-controls">
               <div class="segmented" role="group" aria-label="Schedule type">
                 <label><input type="radio" name="sched-mode" value="fixed" checked><span>Fixed time</span></label>
-                <label><input type="radio" name="sched-mode" value="interval"><span>Every X hours</span></label>
+                <label><input type="radio" name="sched-mode" value="interval"><span>Every <em class="math-x">x</em> hours</span></label>
               </div>
               <div id="sched-fixed">
-                <label for="sched-time">Wake time (your local time)</label>
-                <input type="time" id="sched-time" value="08:00">
+                <div class="times-head">
+                  <span class="field-label">Wake times (your local time)</span>
+                  <button id="add-sched-time" type="button" class="text-button">+ Add time</button>
+                </div>
+                <div id="sched-times" class="time-list"></div>
                 <span class="days-label">Days</span>
                 <div id="sched-days" class="day-grid" role="group" aria-label="Wake days">
                   <button type="button" class="day-btn on" data-day="mon" title="Monday" aria-pressed="true">Mo</button>

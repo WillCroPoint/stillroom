@@ -17,6 +17,6 @@ app = BUNDLE(coll, name=app_name + '.app', icon=str(root / 'web/icon.png'),
     bundle_identifier='com.willcropoint.stillroom',
     info_plist={'CFBundleName': app_name,
                 'CFBundleDisplayName': app_name,
-                'CFBundleShortVersionString': '0.1.0',
+                'CFBundleShortVersionString': '0.2.0',
                 'NSHighResolutionCapable': True,
                 'NSLocalNetworkUsageDescription': 'Stillroom sends your images to your Fraimic frames on your local network.'})

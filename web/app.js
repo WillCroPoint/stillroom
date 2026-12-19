@@ -154,9 +154,61 @@ function setView(view) {
   $('wakes-popover').hidden = true;
   $('sync-badge').setAttribute('aria-expanded', 'false');
   if (view === 'queue') {
-    renderQueueView();
+    renderQueueView(true);
+    refreshLiveState();
   }
   refreshControls();
+}
+
+const MAX_WAKE_TIMES = 5;
+
+function getScheduleTimeInputs() {
+  return [...$('sched-times').querySelectorAll('input[type=time]')];
+}
+
+function updateAddTimeButton() {
+  const enabled = $('sched-enabled').checked;
+  const inputs = getScheduleTimeInputs();
+  const hasEmpty = inputs.some(inp => !inp.value);
+  const btn = $('add-sched-time');
+  btn.hidden = inputs.length >= MAX_WAKE_TIMES;
+  btn.disabled = state.busy || !enabled || !frame() || hasEmpty || inputs.length >= MAX_WAKE_TIMES;
+  btn.title = hasEmpty ? 'Fill in the current wake time before adding another' : 'Add another daily wake time (up to 5)';
+}
+
+function renderScheduleTimes(times) {
+  const list = $('sched-times');
+  list.replaceChildren();
+  const values = Array.isArray(times) && times.length ? times.slice(0, MAX_WAKE_TIMES) : ['08:00'];
+  const showRemove = values.length > 1;
+  values.forEach((value, idx) => {
+    const row = document.createElement('div');
+    row.className = 'time-row';
+    const inp = document.createElement('input');
+    inp.type = 'time';
+    inp.required = true;
+    inp.value = value || '';
+    inp.setAttribute('aria-label', `Wake time ${idx + 1}`);
+    inp.oninput = () => updateAddTimeButton();
+    row.append(inp);
+    if (showRemove) {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'time-remove';
+      del.textContent = '×';
+      del.title = 'Remove wake time';
+      del.setAttribute('aria-label', `Remove wake time ${idx + 1}`);
+      del.onclick = () => {
+        const current = getScheduleTimeInputs().map(el => el.value);
+        current.splice(idx, 1);
+        renderScheduleTimes(current.length ? current : ['08:00']);
+        updateScheduleControlsState();
+      };
+      row.append(del);
+    }
+    list.append(row);
+  });
+  updateAddTimeButton();
 }
 
 function updateScheduleControlsState() {
@@ -168,9 +220,10 @@ function updateScheduleControlsState() {
   for (const el of $('sched-controls').querySelectorAll('input, select, button')) {
     el.disabled = state.busy || !enabled || !frame();
   }
+  updateAddTimeButton();
 }
 
-function renderQueueView() {
+function renderQueueView(syncForm = true) {
   const f = frame();
   const queue = activeQueue();
   $('queue-tab-count').textContent = String(queue.items.length);
@@ -182,20 +235,22 @@ function renderQueueView() {
   $('queue-eyebrow').textContent = `QUEUED FOR ${f.name.toUpperCase()}`;
 
   const sched = queue.schedule;
-  $('sched-enabled').checked = Boolean(sched.enabled);
-  const modeRadio = document.querySelector(`input[name=sched-mode][value="${sched.mode === 'interval' ? 'interval' : 'fixed'}"]`);
-  if (modeRadio) {
-    modeRadio.checked = true;
+  if (syncForm) {
+    $('sched-enabled').checked = Boolean(sched.enabled);
+    const modeRadio = document.querySelector(`input[name=sched-mode][value="${sched.mode === 'interval' ? 'interval' : 'fixed'}"]`);
+    if (modeRadio) {
+      modeRadio.checked = true;
+    }
+    renderScheduleTimes(sched.times && sched.times.length ? sched.times : ['08:00']);
+    $('sched-interval').value = String(sched.interval_minutes || 1440);
+    const activeDays = new Set(sched.weekdays || []);
+    for (const btn of $('sched-days').querySelectorAll('.day-btn')) {
+      const on = activeDays.has(btn.dataset.day);
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', String(on));
+    }
+    updateScheduleControlsState();
   }
-  $('sched-time').value = (sched.times && sched.times[0]) || '08:00';
-  $('sched-interval').value = String(sched.interval_minutes || 1440);
-  const activeDays = new Set(sched.weekdays || []);
-  for (const btn of $('sched-days').querySelectorAll('.day-btn')) {
-    const on = activeDays.has(btn.dataset.day);
-    btn.classList.toggle('on', on);
-    btn.setAttribute('aria-pressed', String(on));
-  }
-  updateScheduleControlsState();
 
   const badge = $('sync-badge');
   const wakes = (sched.next_wakes || []).filter(w => Date.parse(w) > Date.now() - 120000);
@@ -374,7 +429,7 @@ async function runQueueAction(action, payload) {
     if (result.message) {
       showQueueBanner(result.message, result.ok === false ? 'warn' : 'success');
     }
-    renderQueueView();
+    renderQueueView(false);
   } catch (error) {
     showQueueBanner(error.message, 'error');
   } finally {
@@ -906,6 +961,17 @@ $('sched-enabled').onchange = updateScheduleControlsState;
 for (const radio of document.querySelectorAll('input[name=sched-mode]')) {
   radio.onchange = updateScheduleControlsState;
 }
+$('add-sched-time').onclick = () => {
+  const current = getScheduleTimeInputs().map(el => el.value);
+  if (current.length >= MAX_WAKE_TIMES || current.some(v => !v)) {
+    return;
+  }
+  current.push('');
+  renderScheduleTimes(current);
+  updateScheduleControlsState();
+  const inputs = getScheduleTimeInputs();
+  inputs[inputs.length - 1]?.focus();
+};
 for (const btn of $('sched-days').querySelectorAll('.day-btn')) {
   btn.onclick = () => {
     const on = !btn.classList.contains('on');
@@ -921,11 +987,22 @@ $('save-schedule').onclick = async () => {
   }
   const enabled = $('sched-enabled').checked;
   const mode = document.querySelector('input[name=sched-mode]:checked').value;
+  const timeInputs = getScheduleTimeInputs();
+  const rawTimes = timeInputs.map(el => el.value.trim());
+  if (enabled && mode === 'fixed') {
+    const emptyIdx = rawTimes.findIndex(v => !v);
+    if (emptyIdx !== -1) {
+      showQueueBanner('Fill in every wake time or remove empty rows before saving.', 'error');
+      timeInputs[emptyIdx]?.focus();
+      return;
+    }
+  }
+  const times = rawTimes.filter(Boolean);
   const weekdays = [...$('sched-days').querySelectorAll('.day-btn.on')].map(b => b.dataset.day);
   const payload = {
     enabled,
     mode,
-    times: [$('sched-time').value || '08:00'],
+    times: times.length ? times : ['08:00'],
     weekdays,
     interval_minutes: Number($('sched-interval').value),
   };
@@ -940,7 +1017,7 @@ $('save-schedule').onclick = async () => {
       state.frameStatus[f.id] = result.battery_status;
       renderBattery();
     }
-    renderQueueView();
+    renderQueueView(true);
     const kind = result.ok ? 'success' : (result.reason === 'firmware_too_old' ? 'error' : 'warn');
     showQueueBanner(result.message, kind);
   } catch (error) {
@@ -1026,11 +1103,7 @@ $('refresh-battery').onclick = async () => {
       if (result.ok) {
         showFrameNotice(result.message, 'success');
       } else if (result.status) {
-        const ago = formatAge(result.status.checked_at, false);
-        showFrameNotice(
-          `${result.message} Last known: ${Number(result.status.battery.percent)}% (${ago}).`,
-          'warn'
-        );
+        showFrameNotice(`${result.message} Keeping the last known reading.`, 'warn');
       } else {
         showFrameNotice(result.message, 'warn');
       }
@@ -1420,5 +1493,37 @@ $('send').onclick = async () => {
   }
 })();
 
-// Keep relative timestamps fresh while the page stays open (local math only, no network calls).
-setInterval(renderBattery, 60000);
+// Refresh queue items, next-wake badge and battery from the local server only (zero frame polling),
+// without touching any in-progress edits in the left-hand schedule form.
+async function refreshLiveState() {
+  if (state.busy || state.checkingBattery || document.hidden) {
+    return;
+  }
+  try {
+    const data = await api('/api/state');
+    if (data.frame_status) {
+      state.frameStatus = data.frame_status;
+    }
+    if (data.queues) {
+      state.queues = data.queues;
+    }
+    renderBattery();
+    renderQueueView(false);
+  } catch {
+    // Ignore transient local polling errors silently.
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.view === 'queue') {
+    refreshLiveState();
+  }
+});
+
+// Keep relative timestamps fresh while the page stays open, and refresh queue state every 30s when visible.
+setInterval(() => {
+  renderBattery();
+  if (state.view === 'queue') {
+    refreshLiveState();
+  }
+}, 30000);

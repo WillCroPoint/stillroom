@@ -90,8 +90,9 @@ def validate_schedule_input(data):
             times.append(normalized)
     if enabled and mode == 'fixed' and not times:
         raise ValueError('Choose at least one wake time.')
-    if len(times) > 8:
-        raise ValueError('Maximum 8 wake times per frame.')
+    if len(times) > 5:
+        raise ValueError('Maximum 5 wake times per frame.')
+    times.sort()
 
     raw_days = data.get('weekdays', list(VALID_WEEKDAYS))
     if not isinstance(raw_days, list):
