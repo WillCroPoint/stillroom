@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import sys
 from threading import Event, Lock, Thread
+import time
 
 from frame_api import (
     FrameAPIError,
@@ -29,6 +30,7 @@ from frame_queue import utc_now_iso
 UPLOAD_RETRY_SECONDS = 20.0
 UPLOAD_MAX_ATTEMPTS = 4
 WAKE_POLL_SECONDS = 10.0
+TIME_SYNC_RETRY_SECONDS = 3.0
 
 
 def _log(message):
@@ -254,6 +256,33 @@ def sync_frame_schedule(frame, queue_store, on_battery=None):
             'battery_status': battery_status,
         }
 
+    # Right after waking from deep sleep, a frame can answer HTTP a couple of seconds
+    # before its NTP clock finishes syncing. Wait briefly and retry once when enabling.
+    if schedule['enabled'] and info.get('time_synced') is False:
+        time.sleep(TIME_SYNC_RETRY_SECONDS)
+        refreshed = read_info(frame['host'], timeout=3)
+        if refreshed is not None:
+            info = refreshed
+            if on_battery is not None and info.get('battery') is not None:
+                battery_status = on_battery(frame_id, info['battery'])
+        if refreshed is None or info.get('time_synced') is False:
+            updated = queue_store.update_schedule(frame_id, {
+                'pending_sync': True,
+                'sync_error': None,
+                'firmware_version': firmware or schedule.get('firmware_version'),
+            })
+            return {
+                'ok': False,
+                'reason': 'clock_unsynced',
+                'schedule': updated,
+                'message': (
+                    f'{frame["name"]} just woke up and is still syncing its clock — '
+                    f'wait a few seconds and click Sync now.'
+                ),
+                'battery_status': battery_status,
+            }
+        now_utc = datetime.now(timezone.utc)
+
     frame_offset = parse_frame_offset_from_info(info.get('local_time'), now_utc=now_utc)
     if frame_offset is None:
         frame_offset = schedule.get('frame_offset_minutes')
@@ -312,6 +341,22 @@ def sync_frame_schedule(frame, queue_store, on_battery=None):
         }
 
     utc_wakes, exact_offset = parse_next_wakes(reply.get('next_wakes'))
+    if schedule['enabled'] and reply.get('time_valid') is False and not utc_wakes:
+        updated = queue_store.update_schedule(frame_id, {
+            'pending_sync': True,
+            'sync_error': None,
+            'firmware_version': firmware or schedule.get('firmware_version'),
+        })
+        return {
+            'ok': False,
+            'reason': 'clock_unsynced',
+            'schedule': updated,
+            'message': (
+                f'{frame["name"]} just woke up and is still syncing its clock — '
+                f'wait a few seconds and click Sync now.'
+            ),
+            'battery_status': battery_status,
+        }
     if exact_offset is not None:
         frame_offset = exact_offset
     max_idle = reply.get('max_idle') if type(reply.get('max_idle')) is int and reply['max_idle'] > 0 else 120
@@ -560,7 +605,11 @@ class WakeScheduler:
             # 2. Check clock/DST drift or pending_sync, and refresh next_wakes.
             sched = self._queue_store.get_schedule(fid)
             srv_offset = server_utc_offset_minutes()
-            frame_offset = parse_frame_offset_from_info(info.get('local_time'))
+            frame_offset = (
+                parse_frame_offset_from_info(info.get('local_time'))
+                if info.get('time_synced') is not False
+                else None
+            )
             offset_drifted = (
                 sched.get('enabled')
                 and sched.get('mode') == 'fixed'

@@ -132,10 +132,12 @@ def read_info(host, timeout=2):
         firmware = info.get('firmware_version')
         device = info.get('device') if isinstance(info.get('device'), dict) else {}
         local_time = device.get('local_time')
+        time_synced = device.get('time_synced')
         return {
             'battery': _parse_battery(info),
             'firmware_version': firmware if isinstance(firmware, str) and firmware.strip() else None,
             'local_time': local_time if isinstance(local_time, str) and local_time.strip() else None,
+            'time_synced': time_synced if type(time_synced) is bool else None,
         }
     except urllib.error.HTTPError as exc:
         exc.close()

@@ -222,6 +222,45 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(attempts, [1, 2])
         self.assertEqual(self.store.get_frame('living')['items'], [])
 
+    def test_sync_retries_once_when_frame_clock_not_yet_synced(self):
+        self.store.update_schedule('living', {'enabled': True, 'mode': 'fixed', 'times': ['08:00']})
+        infos = [
+            {'battery': {'percent': 70, 'charging': False}, 'firmware_version': '0.2.31', 'local_time': '1970-01-01T00:00:05', 'time_synced': False},
+            {'battery': {'percent': 70, 'charging': False}, 'firmware_version': '0.2.31', 'local_time': '2026-12-19T12:00:00', 'time_synced': True},
+        ]
+        with patch.object(scheduler, 'TIME_SYNC_RETRY_SECONDS', 0), \
+             patch('scheduler.server_utc_offset_minutes', return_value=60), \
+             patch('scheduler.read_info', side_effect=infos), \
+             patch('scheduler.parse_frame_offset_from_info', return_value=-300), \
+             patch('scheduler.set_wake_schedule', return_value={'enabled': True, 'time_valid': True, 'max_idle': 120, 'next_wakes': ['2026-12-20T02:00:00-05:00']}) as post_sched:
+            res = scheduler.sync_frame_schedule(self.frame, self.store)
+        self.assertTrue(res['ok'])
+        self.assertEqual(post_sched.call_args.kwargs['times'], ['02:00'])
+        self.assertFalse(res['schedule']['pending_sync'])
+        self.assertEqual(res['schedule']['next_wakes'], ['2026-12-20T07:00:00Z'])
+
+    def test_sync_keeps_pending_when_clock_stays_unsynced_but_allows_disable(self):
+        self.store.update_schedule('living', {'enabled': True, 'mode': 'fixed', 'times': ['08:00']})
+        unsynced = {'battery': {'percent': 70, 'charging': False}, 'firmware_version': '0.2.31', 'local_time': '1970-01-01T00:00:05', 'time_synced': False}
+        with patch.object(scheduler, 'TIME_SYNC_RETRY_SECONDS', 0), \
+             patch('scheduler.read_info', return_value=unsynced), \
+             patch('scheduler.set_wake_schedule') as post_sched:
+            res = scheduler.sync_frame_schedule(self.frame, self.store)
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['reason'], 'clock_unsynced')
+        self.assertTrue(res['schedule']['pending_sync'])
+        post_sched.assert_not_called()
+
+        # Disabling should still succeed immediately even if time_synced is False.
+        self.store.update_schedule('living', {'enabled': False})
+        with patch.object(scheduler, 'TIME_SYNC_RETRY_SECONDS', 0), \
+             patch('scheduler.read_info', return_value=unsynced), \
+             patch('scheduler.set_wake_schedule', return_value={'enabled': False, 'next_wakes': []}) as post_sched:
+            res = scheduler.sync_frame_schedule(self.frame, self.store)
+        self.assertTrue(res['ok'])
+        self.assertFalse(res['schedule']['pending_sync'])
+        post_sched.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()
