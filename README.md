@@ -6,6 +6,9 @@ The interface supports Fraimic 13.3-inch and 31.5-inch frames, remembers each fr
 
 Stillroom is an independent open-source companion, not affiliated with, sponsored by, or endorsed by Fraimic. It builds on the [original Fraimic converter](https://github.com/Fraimic/fraimic_bin_converter).
 
+> [!NOTE]
+> **Known issue (dithering on cyan/magenta-heavy images):** Using `Floyd–Steinberg · serpentine`, `Stucki`, or `Sierra` on images with large cyan, turquoise, sky-blue, or magenta/lavender areas can cause colour patches to bleed onto nearby subjects. **Workaround:** switch to **`Floyd–Steinberg · fast`** (the default) for those images. A fix is planned for the next release (`v0.3.0`).
+
 ![Stillroom: landscape cropping, battery status, six-colour preview and queue controls](docs/images/stillroom-screenshot.jpg)
 
 ## Why Stillroom?
