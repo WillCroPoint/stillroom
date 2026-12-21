@@ -119,13 +119,19 @@ def _clean_schedule(raw):
     schedule = default_schedule()
     if not isinstance(raw, dict):
         return schedule
+    raw_times = raw.get('times', ['08:00'])
+    if isinstance(raw_times, list):
+        raw_times = raw_times[:MAX_WAKE_TIMES]
+    raw_interval = raw.get('interval_minutes', 1440)
+    if type(raw_interval) is not int or raw_interval not in VALID_INTERVAL_MINUTES:
+        raw_interval = 1440
     try:
         validated = validate_schedule_input({
             'enabled': raw.get('enabled', False) if type(raw.get('enabled')) is bool else False,
             'mode': raw.get('mode', 'fixed'),
-            'times': raw.get('times', ['08:00']),
+            'times': raw_times,
             'weekdays': raw.get('weekdays', list(VALID_WEEKDAYS)),
-            'interval_minutes': raw.get('interval_minutes', 1440),
+            'interval_minutes': raw_interval,
         })
         schedule.update(validated)
     except ValueError:

@@ -76,6 +76,22 @@ class FrameQueueStoreTests(unittest.TestCase):
         reloaded.load_all(['f1'])
         self.assertEqual([it['id'] for it in reloaded.get_frame('f1')['items']], [a['id']])
 
+    def test_clean_schedule_migrates_legacy_five_times_and_invalid_interval(self):
+        frame_dir = self.root / 'queue' / 'f1'
+        frame_dir.mkdir(parents=True)
+        (frame_dir / 'queue.json').write_text(
+            '{"version":1,"items":[],"schedule":{"enabled":true,"mode":"fixed",'
+            '"times":["07:00","10:00","14:00","18:00","22:00"],'
+            '"weekdays":["mon","fri"],"interval_minutes":100}}'
+        )
+        store = FrameQueueStore(self.root / 'queue')
+        store.load_all(['f1'])
+        sched = store.get_schedule('f1')
+        self.assertTrue(sched['enabled'])
+        self.assertEqual(sched['times'], ['07:00', '10:00', '14:00', '18:00'])
+        self.assertEqual(sched['weekdays'], ['mon', 'fri'])
+        self.assertEqual(sched['interval_minutes'], 1440)
+
     def test_orphan_prune_and_dst_drift_on_startup(self):
         store = FrameQueueStore(self.root / 'queue')
         store.load_all(['f1', 'f2'])
