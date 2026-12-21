@@ -270,7 +270,7 @@ curl -X POST \
 
 ### Notes
 
-- **Finding the address.** `fraimic.local` resolves via mDNS on most home networks. If it doesn't resolve, use the frame's IP address (visible in your router's DHCP client table). **With more than one frame, always use IP addresses** — the `fraimic.local` name only points at whichever single frame currently owns it.
+- **Finding the address.** `fraimic.local` resolves via mDNS on most home networks. If it doesn't resolve, use the frame's IP address (visible in your router's DHCP client table). **With more than one frame, use reserved IP addresses** (or each frame's individual `fraimic_XXXXX.local` name matching its setup WiFi name) — plain `fraimic.local` only points at whichever single frame currently owns it.
 - **Orientation.** Both BIN formats store a portrait framebuffer. Use `upload.py -O portrait` or `-O landscape` to choose the physical frame when converting a source image (default: portrait). Normally omit `-r`; it is only for an extra source rotation before conversion. Existing BIN files are uploaded unchanged; orientation cannot be changed during upload. To preview a BIN made for a horizontal frame, use `decode_bin.py -p -r 270 image.bin`.
 - **Upload errors.** HTTP rejections include the response from the frame. Support for a particular BIN format on the device still depends on its panel and firmware.
 

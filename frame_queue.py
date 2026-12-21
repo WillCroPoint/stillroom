@@ -16,10 +16,9 @@ import tempfile
 from threading import RLock
 import uuid
 
-from frame_api import VALID_WEEKDAYS
+from frame_api import MAX_WAKE_TIMES, VALID_INTERVAL_MINUTES, VALID_WEEKDAYS
 
 MAX_QUEUE_ITEMS = 50
-ALLOWED_INTERVALS = (60, 120, 180, 240, 360, 480, 720, 1440)
 
 
 def utc_now_iso():
@@ -62,6 +61,7 @@ def default_schedule():
         'frame_offset_minutes': None,
         'max_idle': 120,
         'next_wakes': [],
+        'last_delivery_error': None,
     }
 
 
@@ -90,8 +90,8 @@ def validate_schedule_input(data):
             times.append(normalized)
     if enabled and mode == 'fixed' and not times:
         raise ValueError('Choose at least one wake time.')
-    if len(times) > 5:
-        raise ValueError('Maximum 5 wake times per frame.')
+    if len(times) > MAX_WAKE_TIMES:
+        raise ValueError(f'Maximum {MAX_WAKE_TIMES} wake times per frame.')
     times.sort()
 
     raw_days = data.get('weekdays', list(VALID_WEEKDAYS))
@@ -102,8 +102,9 @@ def validate_schedule_input(data):
         raise ValueError('Select at least one day of the week.')
 
     interval = data.get('interval_minutes', 1440)
-    if type(interval) is not int or interval < 5 or interval > 1440:
-        raise ValueError('Interval must be between 5 and 1440 minutes.')
+    if type(interval) is not int or interval not in VALID_INTERVAL_MINUTES:
+        allowed = ', '.join(str(v) for v in VALID_INTERVAL_MINUTES)
+        raise ValueError(f'Interval must be one of {allowed} minutes.')
 
     return {
         'enabled': enabled,
@@ -142,6 +143,17 @@ def _clean_schedule(raw):
             schedule[int_key] = val
     if isinstance(raw.get('next_wakes'), list):
         schedule['next_wakes'] = [w for w in raw['next_wakes'] if isinstance(w, str) and w][:10]
+    raw_err = raw.get('last_delivery_error')
+    if (
+        isinstance(raw_err, dict)
+        and isinstance(raw_err.get('at'), str) and raw_err['at']
+        and isinstance(raw_err.get('message'), str) and raw_err['message']
+    ):
+        schedule['last_delivery_error'] = {
+            'at': raw_err['at'],
+            'item_name': str(raw_err.get('item_name') or '')[:120],
+            'message': raw_err['message'][:240],
+        }
     return schedule
 
 

@@ -2,7 +2,7 @@
 
 A local image preparation app for Fraimic frames, with a Spectra 6 `.bin` converter. Choose a frame, crop and rotate your image, adjust its colours, preview the six-colour result, and send it to your frame over your local network — immediately, or via a per-frame carousel queue with scheduled wakes. Images are processed on the computer running Stillroom; no cloud service or online account is required.
 
-The interface supports Fraimic 13.3-inch and 31.5-inch frames, remembers each frame’s last known battery status (with on-demand refresh), manages per-frame upload queues (`Keep` / `Once`) synced to the frame’s wake schedule (firmware `0.2.31+`), and exposes a simple local HTTP API so Bash scripts or AI agents can push images directly into a frame’s queue. The command-line converter remains available for individual images and batch processing.
+The interface supports Fraimic 13.3-inch and 31.5-inch frames, remembers each frame’s last known battery status (with on-demand refresh), manages per-frame upload queues (`Keep` / `Once`) synced to the frame’s built-in wake schedule, and exposes a simple local HTTP API so Bash scripts or AI agents can push images directly into a frame’s queue. The command-line converter remains available for individual images and batch processing.
 
 Stillroom is an independent open-source companion, not affiliated with, sponsored by, or endorsed by Fraimic. It builds on the [original Fraimic converter](https://github.com/Fraimic/fraimic_bin_converter).
 
@@ -69,7 +69,7 @@ The interface processes one image at a time (up to 60 MB and 40 megapixels). For
 
 ## Queue, carousel & automation API
 
-Switch to the **Queue** tab to manage a per-frame carousel and configure the frame’s built-in wake schedule (requires Fraimic firmware `0.2.31` or newer). Each queued image can be toggled between **Keep** (stays in the rotating carousel) and **Once** (removed automatically after sending). Stillroom handles each frame’s internal clock offset and daylight saving changes automatically, and never polls outside scheduled wake windows.
+Switch to the **Queue** tab to manage a per-frame carousel and configure the frame’s built-in wake schedule (requires a Fraimic firmware with `/api/wake-schedule` support). Each queued image can be toggled between **Keep** (stays in the rotating carousel) and **Once** (removed automatically after sending). Stillroom handles each frame’s internal clock offset and daylight saving changes automatically, never polls outside scheduled wake windows, and puts the frame back to sleep right after a scheduled upload finishes to save battery.
 
 ![Queue and wake schedule view with a one-time agenda card and a kept photo](docs/images/guide-queue.jpg)
 

@@ -12,7 +12,9 @@ import urllib.request
 
 from panels import PANELS, panels_for_bin_size
 
-MIN_WAKE_FIRMWARE = (0, 2, 31)
+DEFAULT_UPLOAD_TIMEOUT = 90
+MAX_WAKE_TIMES = 4
+VALID_INTERVAL_MINUTES = (60, 90, 120, 180, 240, 360, 480, 720, 1440)
 VALID_WEEKDAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 
 
@@ -24,24 +26,6 @@ class FrameAPIError(Exception):
         self.status = status
         self.code = code
         self.unreachable = unreachable
-
-
-def parse_firmware_version(version):
-    """Parse a semantic-like firmware string such as '0.2.31' into an int tuple, or None."""
-    if not isinstance(version, str):
-        return None
-    match = re.match(r'\s*v?(\d+)\.(\d+)\.(\d+)', version)
-    if not match:
-        return None
-    return tuple(int(part) for part in match.groups())
-
-
-def firmware_supports_wake(version):
-    """Return True if version is >= 0.2.31, False if older, None if unknown."""
-    parsed = parse_firmware_version(version)
-    if parsed is None:
-        return None
-    return parsed >= MIN_WAKE_FIRMWARE
 
 
 def upload_error(body):
@@ -66,7 +50,7 @@ def _expected_sizes_text():
     )
 
 
-def upload_bin(host, bin_path, timeout=30, screen=None):
+def upload_bin(host, bin_path, timeout=DEFAULT_UPLOAD_TIMEOUT, screen=None):
     """POST a .bin to http://<host>/api/image. Return (http_status, body_text)."""
     with open(bin_path, 'rb') as f:
         data = f.read()
@@ -213,8 +197,9 @@ def build_wake_schedule_payload(*, enabled, mode='fixed', times=None, interval_m
     if not days:
         raise ValueError('Select at least one weekday.')
     if mode == 'interval':
-        if not isinstance(interval_minutes, int) or interval_minutes < 5:
-            raise ValueError('Interval must be at least 5 minutes.')
+        if type(interval_minutes) is not int or interval_minutes not in VALID_INTERVAL_MINUTES:
+            allowed = ', '.join(str(v) for v in VALID_INTERVAL_MINUTES)
+            raise ValueError(f'Interval must be one of {allowed} minutes.')
         return {
             'enabled': True,
             'interval_minutes': interval_minutes,
@@ -224,6 +209,8 @@ def build_wake_schedule_payload(*, enabled, mode='fixed', times=None, interval_m
         cleaned = list(times or [])
         if not cleaned or any(not isinstance(t, str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', t) for t in cleaned):
             raise ValueError('Provide at least one wake time in HH:MM format.')
+        if len(cleaned) > MAX_WAKE_TIMES:
+            raise ValueError(f'Maximum {MAX_WAKE_TIMES} wake times per frame.')
         return {
             'enabled': True,
             'times': cleaned,
@@ -242,3 +229,21 @@ def set_wake_schedule(host, *, enabled, mode='fixed', times=None, interval_minut
         weekdays=weekdays,
     )
     return _json_request(host, '/api/wake-schedule', method='POST', payload=payload, timeout=timeout)
+
+
+def sleep_frame(host, timeout=3):
+    """Best-effort POST http://<host>/api/sleep after a scheduled upload to save battery.
+
+    Returns True if the frame accepted deep sleep, False if blocked (e.g. HTTP 409
+    charging_cable_connected) or unreachable.
+    """
+    request = urllib.request.Request(f'http://{host}/api/sleep', data=b'', method='POST')
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            response.read(4096)
+            return 200 <= response.status < 300
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return False
+    except (OSError, http.client.HTTPException):
+        return False

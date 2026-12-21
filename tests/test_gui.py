@@ -81,6 +81,13 @@ class GUIImageTests(unittest.TestCase):
         for host in ['fraimic.local','192.168.1.5','127.0.0.1:12345','[::1]:8080']:
             self.assertEqual(gui.validate_host(host),host)
         with self.assertRaises(gui.APIError): gui.validate_frames({'version':1,'frames':[FRAME,FRAME]})
+        slugged = gui.validate_frames({'version': 1, 'frames': [
+            {'name': 'Fraimic salon', 'host': 'fraimic.local', 'screen': '315', 'orientation': 'landscape'},
+            {'name': 'Fraimic salon', 'host': '192.168.1.5', 'screen': '133', 'orientation': 'portrait'},
+            {'name': 'Étage 2!', 'host': '192.168.1.6', 'screen': '133', 'orientation': 'portrait'},
+            {'id': 'existing_uuid_123', 'name': 'Keep ID', 'host': '192.168.1.7', 'screen': '133', 'orientation': 'portrait'},
+        ]})['frames']
+        self.assertEqual([f['id'] for f in slugged], ['fraimic-salon', 'fraimic-salon-2', 'etage-2', 'existing_uuid_123'])
         self.assertIsNone(gui.load_api_token({'STILLROOM_API_TOKEN': ''}))
         self.assertEqual(gui.load_api_token({'STILLROOM_API_TOKEN': '  abc123  '}), 'abc123')
         with self.assertRaises(ValueError):

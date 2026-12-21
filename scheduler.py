@@ -18,10 +18,10 @@ import time
 from frame_api import (
     FrameAPIError,
     VALID_WEEKDAYS,
-    firmware_supports_wake,
     read_info,
     read_wake_schedule,
     set_wake_schedule,
+    sleep_frame,
     upload_bin,
     upload_error,
 )
@@ -31,6 +31,8 @@ UPLOAD_RETRY_SECONDS = 20.0
 UPLOAD_MAX_ATTEMPTS = 4
 WAKE_POLL_SECONDS = 10.0
 TIME_SYNC_RETRY_SECONDS = 3.0
+MIN_RETRY_REMAINING_BY_SCREEN = {'315': 40.0, '133': 15.0}
+DEFAULT_MIN_RETRY_REMAINING = 20.0
 
 
 def _log(message):
@@ -238,23 +240,6 @@ def sync_frame_schedule(frame, queue_store, on_battery=None):
         battery_status = on_battery(frame_id, info['battery'])
 
     firmware = info.get('firmware_version')
-    if firmware_supports_wake(firmware) is False:
-        updated = queue_store.update_schedule(frame_id, {
-            'pending_sync': False,
-            'sync_error': 'firmware_too_old',
-            'firmware_version': firmware,
-            'next_wakes': [],
-        })
-        return {
-            'ok': False,
-            'reason': 'firmware_too_old',
-            'schedule': updated,
-            'message': (
-                f'{frame["name"]} is running firmware {firmware}. '
-                f'Scheduled wake requires firmware 0.2.31 or newer — please update your frame first.'
-            ),
-            'battery_status': battery_status,
-        }
 
     # Right after waking from deep sleep, a frame can answer HTTP a couple of seconds
     # before its NTP clock finishes syncing. Wait briefly and retry once when enabling.
@@ -314,13 +299,14 @@ def sync_frame_schedule(frame, queue_store, on_battery=None):
                 'firmware_version': firmware,
                 'next_wakes': [],
             })
+            fw_note = f' (firmware {firmware})' if firmware else ''
             return {
                 'ok': False,
                 'reason': 'firmware_too_old',
                 'schedule': updated,
                 'message': (
-                    f'{frame["name"]} does not support /api/wake-schedule. '
-                    f'Update the frame to firmware 0.2.31 or newer.'
+                    f'{frame["name"]}{fw_note} does not support scheduled wakes — '
+                    f'please update your frame firmware first.'
                 ),
                 'battery_status': battery_status,
             }
@@ -416,6 +402,9 @@ def send_next_queued_image(frame, queue_store, on_battery=None):
         }
 
     updated_queue = queue_store.advance_after_send(frame_id, item['id'])
+    if updated_queue['schedule'].get('last_delivery_error') is not None:
+        queue_store.update_schedule(frame_id, {'last_delivery_error': None})
+        updated_queue = queue_store.get_frame(frame_id)
 
     battery_status = None
     info = read_info(frame['host'], timeout=2)
@@ -549,6 +538,15 @@ class WakeScheduler:
                 # Frame did not answer during this window. If this was a primary
                 # fixed-time wake, add a single +1h DST fallback probe today.
                 sched = self._queue_store.get_schedule(fid)
+                pending_item, _ = self._queue_store.peek_next(fid)
+                if pending_item is not None:
+                    self._queue_store.update_schedule(fid, {
+                        'last_delivery_error': {
+                            'at': utc_now_iso(),
+                            'item_name': pending_item['name'],
+                            'message': f'{fname} did not answer during the wake window.',
+                        },
+                    })
                 if not is_fallback and sched.get('enabled') and sched.get('mode') == 'fixed':
                     with self._state_lock:
                         self._dst_fallbacks.setdefault(fid, []).append(wake_dt + timedelta(hours=1))
@@ -568,12 +566,22 @@ class WakeScheduler:
             _log(f'{fname}: awake{batt_txt}.')
 
             # 1. Push the Next queued image if any (retry transiently within the wake window).
+            sent_image = False
             item, bin_path = self._queue_store.peek_next(fid)
             if item is not None and bin_path is not None and bin_path.is_file():
                 if item.get('screen') and item['screen'] != frame['screen']:
-                    _log(f'{fname}: skipped "{item["name"]}" (panel mismatch: {item["screen"]} vs {frame["screen"]}).')
+                    msg = f'Panel mismatch ({item["screen"]} vs {frame["screen"]}).'
+                    _log(f'{fname}: skipped "{item["name"]}" ({msg})')
+                    self._queue_store.update_schedule(fid, {
+                        'last_delivery_error': {
+                            'at': utc_now_iso(),
+                            'item_name': item['name'],
+                            'message': msg,
+                        },
+                    })
                 else:
-                    sent = False
+                    min_remaining = MIN_RETRY_REMAINING_BY_SCREEN.get(frame['screen'], DEFAULT_MIN_RETRY_REMAINING)
+                    last_err = None
                     for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
                         if self._stop.is_set():
                             break
@@ -582,25 +590,36 @@ class WakeScheduler:
                             rejection = upload_error(body) if 200 <= status < 300 else f'HTTP {status}: {body[:160]}'
                             if rejection is None:
                                 self._queue_store.advance_after_send(fid, item['id'])
+                                self._queue_store.update_schedule(fid, {'last_delivery_error': None})
                                 action = 'rotated (Keep)' if item['keep'] else 'removed (Once)'
                                 _log(f'{fname}: sent "{item["name"]}" on attempt {attempt} -> {action}.')
                                 post_info = read_info(frame['host'], timeout=2)
                                 if post_info and self._on_battery and post_info.get('battery') is not None:
                                     self._on_battery(fid, post_info['battery'])
-                                sent = True
+                                sent_image = True
                                 break
                             err_msg = rejection
                         except Exception as exc:
                             err_msg = str(exc)
+                        last_err = err_msg
                         remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
-                        if attempt >= UPLOAD_MAX_ATTEMPTS or remaining <= 2:
+                        going_to_sleep = 'sleeping' in err_msg.lower()
+                        if going_to_sleep or attempt >= UPLOAD_MAX_ATTEMPTS or remaining - UPLOAD_RETRY_SECONDS < min_remaining:
                             _log(f'{fname}: upload "{item["name"]}" failed on attempt {attempt} ({err_msg}); giving up for this wake.')
                             break
                         wait_s = min(UPLOAD_RETRY_SECONDS, remaining)
                         _log(f'{fname}: upload "{item["name"]}" failed on attempt {attempt} ({err_msg}); retrying in {wait_s:.0f}s.')
                         self._stop.wait(timeout=wait_s)
-                    if not sent and self._stop.is_set():
+                    if not sent_image and self._stop.is_set():
                         _log(f'{fname}: upload "{item["name"]}" aborted (server stopping).')
+                    elif not sent_image and last_err:
+                        self._queue_store.update_schedule(fid, {
+                            'last_delivery_error': {
+                                'at': utc_now_iso(),
+                                'item_name': item['name'],
+                                'message': last_err[:240],
+                            },
+                        })
 
             # 2. Check clock/DST drift or pending_sync, and refresh next_wakes.
             sched = self._queue_store.get_schedule(fid)
@@ -634,6 +653,12 @@ class WakeScheduler:
                     self._queue_store.update_schedule(fid, updates)
                 except FrameAPIError as exc:
                     _log(f'{fname}: could not refresh next_wakes ({exc}).')
+
+            # 3. End the wake window early after a successful scheduled delivery to save battery.
+            # Per Fraimic's spec, the frame finishes rendering before sleeping (and ignores /api/sleep if charging).
+            if sent_image and not self._stop.is_set():
+                if sleep_frame(frame['host']):
+                    _log(f'{fname}: sent /api/sleep to save battery.')
         finally:
             with self._state_lock:
                 self._in_flight.discard(fid)

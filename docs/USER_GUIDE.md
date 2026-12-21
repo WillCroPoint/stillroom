@@ -114,15 +114,15 @@ Select the **Queue** tab at the top of the page to manage the selected frame's u
 - **Send next now ↗:** pushes the **Next** image immediately to an awake frame using the exact same rotation/removal rules as a scheduled wake.
 - **Lightweight storage:** only the converted `.bin` and upright preview `.png` are stored under `queue/<frame_id>/` — Stillroom does not copy or archive your original photos.
 
-### Scheduled wake (firmware `0.2.31+`)
+### Scheduled wake
 
-Fraimic frames running firmware **`0.2.31` or newer** support a local wake schedule (`/api/wake-schedule`). Older firmware versions are detected automatically and flagged with an update notice.
+Fraimic frames with `/api/wake-schedule` firmware support can wake automatically on a schedule. Older firmware versions are detected automatically when syncing and flagged with an update notice.
 
-- **Fixed time:** choose up to 5 daily wake times (in your local time) and which days of the week the frame should wake.
-- **Every X hours:** wake at regular intervals (1 to 24 hours, aligned to the frame's clock) on the selected days.
+- **Fixed time:** choose up to 4 daily wake times (in your local time) and which days of the week the frame should wake.
+- **Every *x* hours:** wake at regular intervals (`1`, `1.5`, `2`, `3`, `4`, `6`, `8`, `12`, or `24` hours, aligned to the frame's clock from midnight) on the selected days.
 - **Clock offset & daylight saving:** Stillroom reads the frame's internal clock automatically and translates your local wake times as needed. If your machine's or frame's daylight saving offset changes, Stillroom detects the drift and re-syncs the schedule at the next wake. Click the green **Synced · Next wake** pill to inspect the next five upcoming wake times in your local time.
 - **First sync & offline frames:** if the frame is asleep when you click **Save & sync**, your settings are saved locally as *Pending sync*. For a frame that does not yet have a wake schedule enabled, tap it once to wake it and click **Sync now** so it learns its first wake time. Later edits sync automatically at the next wake or manual upload.
-- **Keep Stillroom running:** the frame wakes for ~2 minutes (`max_idle`) waiting for Stillroom to push the next image. Always-on hosts such as Docker / Unraid are ideal for scheduled queues; a closed desktop app cannot push while asleep.
+- **Keep Stillroom running & battery saving:** the frame wakes for ~2 minutes (`max_idle`) waiting for Stillroom to push the next image. After a successful scheduled upload, Stillroom sends `/api/sleep` so the frame finishes rendering and sleeps early to save battery (ignored while charging). If a scheduled delivery fails, a discrete notice appears above the queue until dismissed or superseded by a successful send. Always-on hosts such as Docker / Unraid are ideal for scheduled queues; a closed desktop app cannot push while asleep.
 - **Active schedule with an empty queue:** if you remove all queued images while **Enable scheduled wake** is still on, Stillroom skips uploading so the display does not refresh needlessly. Disable **Enable scheduled wake** and click **Save & sync** if you want to save battery.
 
 ## Queue API for scripts and AI agents
@@ -171,7 +171,7 @@ curl -X POST "http://127.0.0.1:8080/api/frames/living-room/queue?keep=0&front=1"
 | `background_angle` | `0`–`360` | `90` | Gradient angle in degrees |
 | `rotation` | `0`, `90`, `180`, `270` | `0` | Clockwise rotation before framing |
 
-Replace `living-room` with your frame's `id` from `frames.json` (also listed by `GET /api/state`). `X-Filename` is optional: if omitted, Stillroom auto-detects whether the uploaded body is an image (`image.png`) or a panel-sized `.bin` (`image.bin`). When running behind Docker or a custom `FRAIMIC_PUBLIC_ORIGIN`, use that exact host and port in your `curl` URL.
+Replace `living-room` with your frame's **API ID** — shown with a one-click **Copy** button under each saved frame in **Manage frames** (new frames automatically get a readable slug from their name; IDs are also listed in `frames.json` and `GET /api/state`). `X-Filename` is optional: if omitted, Stillroom auto-detects whether the uploaded body is an image (`image.png`) or a panel-sized `.bin` (`image.bin`). When running behind Docker or a custom `FRAIMIC_PUBLIC_ORIGIN`, use that exact host and port in your `curl` URL.
 
 ## Application name and independence
 

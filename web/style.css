@@ -1205,6 +1205,27 @@ progress {
   flex: 1;
 }
 
+.delivery-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid #ebd0b3;
+  background: #fdf3e8;
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.delivery-error .text-button {
+  padding: 2px 0;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
 .queue-item {
   display: flex;
   align-items: center;
@@ -1415,25 +1436,63 @@ footer {
   display: grid;
   grid-template-columns: 1fr 1fr 175px 140px auto;
   align-items: end;
-  gap: 12px;
+  column-gap: 12px;
+  row-gap: 10px;
 }
 
 .frame-row-status {
-  margin-top: 10px;
+  grid-column: 1 / 5;
+  grid-row: 2;
   display: flex;
-  align-items: flex-start;
-  gap: 7px;
+  flex-direction: column;
+  gap: 5px;
   font-size: 11px;
+  line-height: 1.5;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
-.frame-row-status .battery-icon {
-  margin-top: 3px;
+.frame-meta-line {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
 }
 
-.frame-row-status > span:last-child {
+.frame-meta-icon {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.frame-row-api {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
   min-width: 0;
+}
+
+.frame-row-api code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--ink);
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0 6px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.frame-row-api .text-button {
+  padding: 0;
+  font-size: 11px;
 }
 
 .frame-row-status strong {
@@ -1461,6 +1520,8 @@ footer {
 .remove-frame {
   color: var(--error);
   padding: 10px;
+  grid-column: 5;
+  grid-row: 1;
 }
 
 .manager-footer {
@@ -1570,7 +1631,14 @@ code {
     gap: 10px;
   }
 
+  .frame-row-status {
+    grid-column: 1;
+    grid-row: 5;
+  }
+
   .remove-frame {
+    grid-column: 1;
+    grid-row: 6;
     padding: 4px 0;
     justify-self: start;
   }

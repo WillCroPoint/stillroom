@@ -160,7 +160,7 @@ function setView(view) {
   refreshControls();
 }
 
-const MAX_WAKE_TIMES = 5;
+const MAX_WAKE_TIMES = 4;
 
 function getScheduleTimeInputs() {
   return [...$('sched-times').querySelectorAll('input[type=time]')];
@@ -173,7 +173,7 @@ function updateAddTimeButton() {
   const btn = $('add-sched-time');
   btn.hidden = inputs.length >= MAX_WAKE_TIMES;
   btn.disabled = state.busy || !enabled || !frame() || hasEmpty || inputs.length >= MAX_WAKE_TIMES;
-  btn.title = hasEmpty ? 'Fill in the current wake time before adding another' : 'Add another daily wake time (up to 5)';
+  btn.title = hasEmpty ? 'Fill in the current wake time before adding another' : `Add another daily wake time (up to ${MAX_WAKE_TIMES})`;
 }
 
 function renderScheduleTimes(times) {
@@ -306,6 +306,17 @@ function renderQueueView(syncForm = true) {
   sendNextBtn.title = queue.items.length === 0
     ? 'Add an image to the queue first'
     : 'Send the Next image immediately (frame must be awake)';
+
+  // Discrete notice if the last scheduled wake failed to deliver
+  const deliveryErr = sched.last_delivery_error;
+  if (deliveryErr && deliveryErr.message) {
+    const ago = formatAge(deliveryErr.at, false);
+    const what = deliveryErr.item_name ? ` ("${deliveryErr.item_name}")` : '';
+    $('delivery-error-text').textContent = `Last scheduled send${what} failed (${ago}): ${deliveryErr.message}`;
+    $('delivery-error').hidden = false;
+  } else {
+    $('delivery-error').hidden = true;
+  }
 
   // Queue items or empty state
   const listEl = $('queue-list');
@@ -549,6 +560,28 @@ function renderBattery() {
   $('refresh-battery').disabled = state.busy || state.checkingBattery;
 }
 
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => {});
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.append(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+  } catch {}
+  ta.remove();
+  return Promise.resolve();
+}
+
+const API_ID_SVG =
+  '<svg width="16" height="12" viewBox="0 0 16 12" fill="none">' +
+  '<path d="M5.2 2.5L1.8 6l3.4 3.5M10.8 2.5L14.2 6l-3.4 3.5M9.1 1.6L6.9 10.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>' +
+  '</svg>';
+
 function renderManagerStatus(statusEl, frameId) {
   statusEl.replaceChildren();
   const entry = frameId ? state.frameStatus[frameId] : null;
@@ -559,11 +592,46 @@ function renderManagerStatus(statusEl, frameId) {
   statusEl.classList.toggle('is-low', isLow);
   statusEl.classList.toggle('is-charging', isCharging);
 
+  if (frameId) {
+    const apiLine = document.createElement('div');
+    apiLine.className = 'frame-meta-line';
+
+    const apiIcon = document.createElement('span');
+    apiIcon.className = 'frame-meta-icon';
+    apiIcon.setAttribute('aria-hidden', 'true');
+    apiIcon.innerHTML = API_ID_SVG;
+
+    const apiBody = document.createElement('span');
+    apiBody.className = 'frame-row-api';
+    const label = document.createElement('span');
+    label.textContent = 'API ID:';
+    const code = document.createElement('code');
+    code.textContent = frameId;
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'text-button';
+    copyBtn.textContent = 'Copy';
+    copyBtn.title = 'Copy frame API ID for scripts and curl';
+    copyBtn.onclick = () => {
+      copyText(frameId);
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => {
+        copyBtn.textContent = 'Copy';
+      }, 1500);
+    };
+    apiBody.append(label, code, copyBtn);
+    apiLine.append(apiIcon, apiBody);
+    statusEl.append(apiLine);
+  }
+
+  const batteryLine = document.createElement('div');
+  batteryLine.className = 'frame-meta-line';
+
   const icon = document.createElement('span');
-  icon.className = 'battery-icon';
+  icon.className = 'frame-meta-icon battery-icon';
   icon.setAttribute('aria-hidden', 'true');
   icon.innerHTML = batterySvg(battery);
-  statusEl.append(icon);
+  batteryLine.append(icon);
 
   const text = document.createElement('span');
   if (!battery) {
@@ -581,7 +649,8 @@ function renderManagerStatus(statusEl, frameId) {
       exact ? ` (${exact})` : ''
     );
   }
-  statusEl.append(text);
+  batteryLine.append(text);
+  statusEl.append(batteryLine);
 }
 
 async function api(path, body, extra = {}) {
@@ -859,20 +928,20 @@ function addFrameRow(item = {}) {
     }
   }
 
-  row.querySelector('button').onclick = () => {
+  row.querySelector('.remove-frame').onclick = () => {
     wrapper.remove();
     invalidate();
   };
   row.addEventListener('input', () => invalidate());
-  wrapper.append(row);
 
   if (item.id) {
     const statusLine = document.createElement('div');
     statusLine.className = 'frame-row-status';
     renderManagerStatus(statusLine, item.id);
-    wrapper.append(statusLine);
+    row.append(statusLine);
   }
 
+  wrapper.append(row);
   $('frame-list').append(wrapper);
 }
 
@@ -1054,6 +1123,7 @@ $('sync-schedule').onclick = async () => {
 };
 
 $('send-next-now').onclick = () => runQueueAction('send-next', {});
+$('dismiss-delivery-error').onclick = () => runQueueAction('dismiss-error', {});
 
 $('add-to-queue').onclick = async () => {
   const f = frame();
@@ -1501,6 +1571,9 @@ async function refreshLiveState() {
   }
   try {
     const data = await api('/api/state');
+    if (data.token) {
+      state.token = data.token;
+    }
     if (data.frame_status) {
       state.frameStatus = data.frame_status;
     }

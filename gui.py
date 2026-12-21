@@ -16,6 +16,7 @@ import secrets
 import signal
 import tempfile
 from threading import RLock
+import unicodedata
 import urllib.error
 from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
@@ -104,21 +105,42 @@ def validate_host(host):
     return host
 
 
+def slugify_frame_id(name, existing_ids):
+    """Derive a clean, unique URL-friendly API ID from a frame's friendly name."""
+    normalized = unicodedata.normalize('NFKD', str(name or '')).encode('ascii', 'ignore').decode('ascii')
+    base = re.sub(r'[^a-z0-9]+', '-', normalized.lower()).strip('-')[:60]
+    if not base:
+        base = uuid.uuid4().hex[:12]
+    candidate = base
+    suffix = 2
+    while candidate in existing_ids:
+        tail = f'-{suffix}'
+        candidate = base[:80 - len(tail)] + tail
+        suffix += 1
+    return candidate
+
+
 def validate_frames(data):
     if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('frames'), list):
         raise APIError('Configuration must contain version: 1 and a frames array.')
     if len(data['frames']) > 100:
         raise APIError('Too many frames (maximum 100).')
     result, ids = [], set()
+    # Reserve explicit IDs first so newly generated slugs never collide with them.
+    reserved = {
+        item.get('id')
+        for item in data['frames']
+        if isinstance(item, dict) and isinstance(item.get('id'), str) and item.get('id')
+    }
     for item in data['frames']:
         if not isinstance(item, dict):
             raise APIError('Invalid frame configuration.')
-        key = item.get('id') or uuid.uuid4().hex
         name = item.get('name', '')
-        if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', key) or key in ids:
-            raise APIError('Frame IDs must be unique letters, numbers, underscores or hyphens.')
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
             raise APIError('Give each frame a name (1–100 characters).')
+        key = item.get('id') or slugify_frame_id(name, ids | reserved)
+        if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', key) or key in ids:
+            raise APIError('Frame IDs must be unique letters, numbers, underscores or hyphens.')
         if item.get('screen') not in converter.PANELS or item.get('orientation') not in ('portrait', 'landscape'):
             raise APIError('Choose a panel model and orientation for each frame.')
         result.append(dict(id=key, name=name.strip(), host=validate_host(item.get('host')),
@@ -462,6 +484,9 @@ class Studio:
             result['frame_id'] = frame['id']
             result.setdefault('queue', self.queue_store.get_frame(frame['id']))
             return result
+        if action == 'dismiss-error':
+            self.queue_store.update_schedule(frame['id'], {'last_delivery_error': None})
+            return {'frame_id': frame['id'], 'queue': self.queue_store.get_frame(frame['id'])}
         item_id = data.get('item_id')
         if not isinstance(item_id, str) or not item_id:
             raise APIError('Missing item_id.')
@@ -766,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = self.studio.start_upload(data)
                 else:
                     frame_match = re.fullmatch(
-                        r'/api/frames/([A-Za-z0-9_-]{1,80})/(battery|queue|queue/(?:remove|move|toggle|send-next)|schedule|schedule/sync)',
+                        r'/api/frames/([A-Za-z0-9_-]{1,80})/(battery|queue|queue/(?:remove|move|toggle|send-next|dismiss-error)|schedule|schedule/sync)',
                         path,
                     )
                     if not frame_match:

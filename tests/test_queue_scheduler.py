@@ -10,16 +10,7 @@ import scheduler
 
 
 class FrameApiScheduleTests(unittest.TestCase):
-    def test_firmware_version_gate(self):
-        self.assertFalse(frame_api.firmware_supports_wake('0.2.30'))
-        self.assertFalse(frame_api.firmware_supports_wake('0.1.99'))
-        self.assertTrue(frame_api.firmware_supports_wake('0.2.31'))
-        self.assertTrue(frame_api.firmware_supports_wake('0.2.32'))
-        self.assertTrue(frame_api.firmware_supports_wake('1.0.0'))
-        self.assertIsNone(frame_api.firmware_supports_wake(None))
-        self.assertIsNone(frame_api.firmware_supports_wake('unknown'))
-
-    def test_wake_payload_avoids_firmware_conflicts(self):
+    def test_wake_payload_avoids_firmware_conflicts_and_validates_spec(self):
         self.assertEqual(
             frame_api.build_wake_schedule_payload(enabled=False, mode='fixed', times=['08:00']),
             {'enabled': False},
@@ -31,10 +22,17 @@ class FrameApiScheduleTests(unittest.TestCase):
         self.assertNotIn('interval_minutes', fixed)
 
         interval = frame_api.build_wake_schedule_payload(
-            enabled=True, mode='interval', times=['08:00'], interval_minutes=360, weekdays=['sat', 'sun']
+            enabled=True, mode='interval', times=['08:00'], interval_minutes=180, weekdays=['sat', 'sun']
         )
-        self.assertEqual(interval, {'enabled': True, 'interval_minutes': 360, 'weekdays': ['sat', 'sun']})
+        self.assertEqual(interval, {'enabled': True, 'interval_minutes': 180, 'weekdays': ['sat', 'sun']})
         self.assertNotIn('times', interval)
+
+        with self.assertRaises(ValueError):
+            frame_api.build_wake_schedule_payload(enabled=True, mode='interval', interval_minutes=100)
+        with self.assertRaises(ValueError):
+            frame_api.build_wake_schedule_payload(
+                enabled=True, mode='fixed', times=['08:00', '10:00', '12:00', '14:00', '16:00']
+            )
 
 
 class FrameQueueStoreTests(unittest.TestCase):
@@ -154,15 +152,14 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(res['schedule']['pending_sync'])
         self.assertIn('Sync now', res['message'])
 
-        # 2. Old firmware (< 0.2.31) -> explicit error, does not call set_wake_schedule.
+        # 2. Old firmware returning HTTP 404 -> flagged as firmware_too_old with version from /api/info.
         with patch('scheduler.read_info', return_value={'battery': {'percent': 80, 'charging': False}, 'firmware_version': '0.2.28', 'local_time': '2026-12-19T12:00:00'}), \
-             patch('scheduler.set_wake_schedule') as post_sched:
+             patch('scheduler.set_wake_schedule', side_effect=frame_api.FrameAPIError('HTTP 404', status=404)):
             res = scheduler.sync_frame_schedule(self.frame, self.store)
         self.assertFalse(res['ok'])
         self.assertEqual(res['reason'], 'firmware_too_old')
         self.assertIn('0.2.28', res['message'])
-        self.assertIn('0.2.31', res['message'])
-        post_sched.assert_not_called()
+        self.assertEqual(res['schedule']['sync_error'], 'firmware_too_old')
 
         # 3. Awake on 0.2.31 -> translates 08:00 CET (+60) to 02:00 EST (-300) and stores UTC next_wakes.
         recorded = []
@@ -180,23 +177,32 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(res['schedule']['pending_sync'])
         self.assertEqual(recorded, [('living', {'percent': 71, 'charging': False})])
 
-    def test_validate_multiple_times_sorted_and_capped_at_five(self):
+    def test_validate_multiple_times_sorted_and_capped_at_four(self):
         v = validate_schedule_input({
             'enabled': True,
             'mode': 'fixed',
             'times': ['21:00', '08:00', '14:30', '08:00'],
             'weekdays': ['mon', 'fri'],
+            'interval_minutes': 180,
         })
         self.assertEqual(v['times'], ['08:00', '14:30', '21:00'])
+        self.assertEqual(v['interval_minutes'], 180)
         with self.assertRaises(ValueError):
             validate_schedule_input({
                 'enabled': True,
                 'mode': 'fixed',
-                'times': ['08:00', '10:00', '12:00', '14:00', '16:00', '18:00'],
+                'times': ['08:00', '10:00', '12:00', '14:00', '16:00'],
+                'weekdays': ['mon'],
+            })
+        with self.assertRaises(ValueError):
+            validate_schedule_input({
+                'enabled': True,
+                'mode': 'interval',
+                'interval_minutes': 100,
                 'weekdays': ['mon'],
             })
 
-    def test_scheduler_retries_transient_upload_failure(self):
+    def test_scheduler_retries_transient_upload_failure_and_sleeps_on_success(self):
         item_bin = self.root / 'src.bin'
         item_png = self.root / 'src.png'
         item_bin.write_bytes(b'\x00' * 10)
@@ -216,11 +222,43 @@ class SchedulerTests(unittest.TestCase):
         with patch.object(scheduler, 'UPLOAD_RETRY_SECONDS', 0.01), \
              patch('scheduler.read_info', return_value={'battery': {'percent': 80, 'charging': False}, 'firmware_version': '0.2.31', 'local_time': '2026-12-19T12:00:00'}), \
              patch('scheduler.upload_bin', side_effect=fake_upload), \
-             patch('scheduler.read_wake_schedule', return_value={'next_wakes': ['2026-12-20T08:00:00+01:00'], 'max_idle': 120}):
+             patch('scheduler.read_wake_schedule', return_value={'next_wakes': ['2026-12-20T08:00:00+01:00'], 'max_idle': 120}), \
+             patch('scheduler.sleep_frame', return_value=True) as mock_sleep:
             sched._execute_window(self.frame, wake_dt, 120, False)
 
         self.assertEqual(attempts, [1, 2])
         self.assertEqual(self.store.get_frame('living')['items'], [])
+        self.assertIsNone(self.store.get_schedule('living')['last_delivery_error'])
+        mock_sleep.assert_called_once_with(self.frame['host'])
+
+    def test_scheduler_records_delivery_error_and_stops_on_503_sleeping(self):
+        item_bin = self.root / 'src.bin'
+        item_png = self.root / 'src.png'
+        item_bin.write_bytes(b'\x00' * 10)
+        item_png.write_bytes(b'PNG')
+        self.store.add_item('living', item_bin, item_png, name='b.png', screen='315', orientation='landscape', keep=True)
+        self.store.update_schedule('living', {'enabled': True, 'mode': 'fixed', 'times': ['08:00']})
+        sched = scheduler.WakeScheduler(lambda: [self.frame], self.store)
+        wake_dt = datetime.now(timezone.utc)
+        attempts = []
+
+        def sleeping_upload(host, bin_path, screen=None):
+            attempts.append(1)
+            return 503, '{"error":"sleeping"}'
+
+        with patch.object(scheduler, 'UPLOAD_RETRY_SECONDS', 0.01), \
+             patch('scheduler.read_info', return_value={'battery': {'percent': 80, 'charging': False}, 'firmware_version': '0.2.31', 'local_time': '2026-12-19T12:00:00'}), \
+             patch('scheduler.upload_bin', side_effect=sleeping_upload), \
+             patch('scheduler.read_wake_schedule', return_value={'next_wakes': ['2026-12-20T08:00:00+01:00'], 'max_idle': 120}), \
+             patch('scheduler.sleep_frame') as mock_sleep:
+            sched._execute_window(self.frame, wake_dt, 120, False)
+
+        self.assertEqual(attempts, [1])
+        err = self.store.get_schedule('living')['last_delivery_error']
+        self.assertIsNotNone(err)
+        self.assertEqual(err['item_name'], 'b.png')
+        self.assertIn('sleeping', err['message'])
+        mock_sleep.assert_not_called()
 
     def test_sync_retries_once_when_frame_clock_not_yet_synced(self):
         self.store.update_schedule('living', {'enabled': True, 'mode': 'fixed', 'times': ['08:00']})

@@ -137,7 +137,9 @@
                 <label for="sched-interval">Wake every</label>
                 <select id="sched-interval">
                   <option value="60">1 hour</option>
+                  <option value="90">1.5 hours</option>
                   <option value="120">2 hours</option>
+                  <option value="180">3 hours</option>
                   <option value="240">4 hours</option>
                   <option value="360">6 hours</option>
                   <option value="480">8 hours</option>
@@ -146,7 +148,7 @@
                 </select>
               </div>
             </div>
-            <p class="hint">Keep Stillroom running (e.g. Docker) so queued images are pushed when the frame wakes. Requires firmware 0.2.31+.</p>
+            <p class="hint">Keep Stillroom running (e.g. Docker) so queued images are pushed when the frame wakes. Requires a firmware with wake-schedule support.</p>
             <div class="schedule-actions">
               <button id="save-schedule" type="button" class="primary">Save &amp; sync</button>
               <button id="sync-schedule" type="button" class="secondary" hidden>Sync now</button>
@@ -157,6 +159,10 @@
           <div class="col-head">
             <span id="queue-summary"><strong>Up next</strong> · 0 images</span>
             <button id="send-next-now" type="button" class="text-button" disabled title="Add an image to the queue first">Send next now ↗</button>
+          </div>
+          <div id="delivery-error" class="delivery-error" role="status" hidden>
+            <span id="delivery-error-text"></span>
+            <button id="dismiss-delivery-error" type="button" class="text-button">Dismiss</button>
           </div>
           <div id="queue-list"></div>
         </div>
